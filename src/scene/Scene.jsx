@@ -1,30 +1,40 @@
 import * as THREE from 'three';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useFrame, useThree } from '@react-three/fiber';
 import { useGLTF, Html } from '@react-three/drei';
 import { HDRLoader } from 'three/addons/loaders/HDRLoader.js';
 import { WebGLPathTracer, DenoiseMaterial } from 'three-gpu-pathtracer';
 import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
-import { N8AOPass } from 'n8ao';
-import { norm } from '../lib/plan.js';
-
-RectAreaLightUniformsLib.init();
-import { MATS, PT_READ } from '../lib/materials.js';
+import { MATS, PT_READ, FINISHES, applyFinish, lampColor as lampColorOf, setMaxAnisotropy } from '../lib/materials.js';
 import { buildShell } from '../lib/shell.js';
 import { buildFurniture } from '../lib/furniture.js';
 import { buildSite } from '../lib/site.js';
-import { sampleCamera } from '../lib/tour.js';
+import { sampleCamera, buildWalkMap, walkValid, walkSpawn, roomName } from '../lib/tour.js';
 import { sunPosition } from '../lib/sun.js';
-import { azimuthToWorld, CM, FLOOR_Y, WALL_H } from '../lib/plan.js';
+import { azimuthToWorld, CM, FLOOR_Y, WALL_H, norm } from '../lib/plan.js';
+
+RectAreaLightUniformsLib.init();
 
 export const PRESETS = {
-  morning: { label: 'בוקר', doy: 110, hour: 9 + 40 / 60, hdri: 'kloofendal_43d_clear_puresky', env: 1.0, sun: 4.2, lights: false, exposure: 1.0, interiorGain: 2.2, portal: 4, portalColor: '#dfe9f5' },
-  evening: { label: 'שקיעה', doy: 110, hour: 19.0, hdri: 'qwantani_dusk_2_puresky', env: 1.0, sun: 1.6, lights: true, exposure: 1.15, interiorGain: 3, portal: 1.6, portalColor: '#ffc89a' },
-  night: { label: 'לילה', doy: 110, hour: 21.5, hdri: 'qwantani_night_puresky', env: 1.6, sun: 0, lights: true, exposure: 1.25, interiorGain: 1, portal: 0.15, portalColor: '#8fa6c8' },
+  morning: { doy: 110, hour: 9 + 40 / 60, hdri: 'kloofendal_43d_clear_puresky', env: 1.0, sun: 4.2, lights: false, exposure: 1.0, interiorGain: 2.2, portal: 4, portalColor: '#dfe9f5' },
+  evening: { doy: 110, hour: 19.0, hdri: 'qwantani_dusk_2_puresky', env: 1.0, sun: 1.6, lights: true, exposure: 1.0, interiorGain: 1.0, portal: 1.6, portalColor: '#ffc89a' },
+  night: { doy: 110, hour: 21.5, hdri: 'qwantani_night_puresky', env: 1.6, sun: 0, lights: true, exposure: 1.25, interiorGain: 1, portal: 0.15, portalColor: '#8fa6c8' },
 };
+// Interactive quality tiers. Exported images always render at full quality.
+export const QUALITY = {
+  high: { dprMax: 2, shadow: 4096, ao: true },
+  performance: { dprMax: 1, shadow: 2048, ao: false },
+};
+
+const EYE_WALK = 160; // cm, standing eye height
+const BLEND_S = 0.8; // seconds to blend the camera between navigation modes
+const METALS = [MATS.Steel, MATS.Bronze];
+const tmpObj = new THREE.PerspectiveCamera(); // camera-type helper: lookAt() aims -Z like the real camera
 
 function Merged({ list, cast = true, receive = true, name }) {
   return (
@@ -41,8 +51,7 @@ function Plant({ x, y, h, idx }) {
   const obj = useMemo(() => {
     const o = gltf.scene.clone(true);
     const box = new THREE.Box3().setFromObject(o);
-    const s = (h * CM) / (box.max.y - box.min.y);
-    o.scale.setScalar(s);
+    o.scale.setScalar((h * CM) / (box.max.y - box.min.y));
     o.traverse((m) => { if (m.isMesh) { m.castShadow = m.receiveShadow = true; } });
     return o;
   }, [gltf, h]);
@@ -51,6 +60,7 @@ function Plant({ x, y, h, idx }) {
 
 function RefOverlay({ S }) {
   const tex = useMemo(() => { const t = new THREE.TextureLoader().load(`/ref/${S.ref}`); t.colorSpace = THREE.SRGBColorSpace; return t; }, [S.ref]);
+  useEffect(() => () => tex.dispose(), [tex]);
   // Calibration from the SketchUp placement: 1.13386 px per cm; refpx = pixel of SketchUp origin (plan 0,1192) from the image's bottom-left.
   const k = 1.13386, w = 1684 / k, h = 2381 / k;
   const left = -S.refpx[0] / k, bottom = 1192 + S.refpx[1] / k;
@@ -62,9 +72,15 @@ function RefOverlay({ S }) {
   );
 }
 
-export function Scene({ S, stops, tRef, preset, realism, showRef, onActive, onSamples, onReady }) {
-  const { gl, scene, camera, size } = useThree();
+const disposeList = (list) => list.forEach(({ geometry }) => geometry.dispose());
+
+export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, finishes, lightTemp, showRef, reduced, activeIdx, lang,
+  onActive, onSamples, onPlanPick, apiRef, walkKeys, onWalkRoom }) {
+  const { gl, scene, camera, size, setDpr, viewport } = useThree();
   const P = PRESETS[preset];
+  const Q = QUALITY[quality] ?? QUALITY.high;
+
+  // ---- Geometry (disposed when the option changes / on unmount) ----------------------------------------
   const shell = useMemo(() => buildShell(S), [S]);
   const furn = useMemo(() => buildFurniture(S), [S]);
   const doorGeoms = useMemo(() => shell.doors.map((d) => {
@@ -73,12 +89,27 @@ export function Scene({ S, stops, tRef, preset, realism, showRef, onActive, onSa
     g.translate(((a + c) / 2) * CM, FLOOR_Y + 1.03, ((b + e) / 2) * CM);
     return { ...d, g };
   }), [shell]);
+  useEffect(() => () => { disposeList(shell.main); disposeList(shell.ceilings); disposeList(shell.glass); doorGeoms.forEach((d) => d.g.dispose()); }, [shell, doorGeoms]);
+  useEffect(() => () => { disposeList(furn.merged); disposeList(furn.glass); }, [furn]);
   const site = useMemo(() => buildSite(), []);
-  const ceilRef = useRef(), upperRef = useRef(), sunRef = useRef(), sunTarget = useMemo(() => new THREE.Object3D(), []);
-  const [envReady, setEnvReady] = useState(0);
-  const hdriSunPhi = useRef({});
+  useEffect(() => () => Object.values(site).forEach(disposeList), [site]);
+  const walkMap = useMemo(() => buildWalkMap(S, shell.colliders), [S, shell]);
 
-  // Sun from date/time (NOAA), mapped to world through the building bearing.
+  const ceilRef = useRef(), upperRef = useRef(), sunRef = useRef(), portalRef = useRef(), lampRef = useRef();
+  const sunTarget = useMemo(() => new THREE.Object3D(), []);
+  const [envReady, setEnvReady] = useState(0);
+
+  useEffect(() => { setMaxAnisotropy(Math.min(16, gl.capabilities.getMaxAnisotropy())); }, [gl]);
+
+  // ---- Finishes and lamp colour ------------------------------------------------------------------------
+  useEffect(() => {
+    for (const slot of Object.keys(FINISHES)) applyFinish(slot, finishes[slot]);
+    st.current.ptKey = '';
+  }, [finishes]);
+  const lampColor = useMemo(() => lampColorOf(lightTemp), [lightTemp]);
+  useEffect(() => { MATS.Lamp.emissive.copy(lampColor); st.current.ptKey = ''; }, [lampColor]);
+
+  // ---- Sun + sky ----------------------------------------------------------------------------------------
   const sun = useMemo(() => sunPosition(2026, P.doy, P.hour), [P]);
   const sunDir = useMemo(() => {
     const [x, z] = azimuthToWorld(sun.azimuth);
@@ -90,7 +121,7 @@ export function Scene({ S, stops, tRef, preset, realism, showRef, onActive, onSa
   useEffect(() => {
     let alive = true;
     new HDRLoader().load(`/assets/hdri/${P.hdri}_2k.hdr`, (tex) => {
-      if (!alive) return;
+      if (!alive) { tex.dispose(); return; }
       tex.mapping = THREE.EquirectangularReflectionMapping;
       const { data, width, height } = tex.image;
       let best = -1, bu = 0;
@@ -102,45 +133,50 @@ export function Scene({ S, stops, tRef, preset, realism, showRef, onActive, onSa
       }
       const phiHdri = (bu - 0.5) * 2 * Math.PI; // three.js equirect: u = atan2(z, x) / 2π + 0.5
       const phiSun = Math.atan2(sunDir.z, sunDir.x);
-      hdriSunPhi.current = { phiHdri, phiSun };
       const old = scene.environment;
       scene.environment = tex; scene.background = tex;
       scene.environmentRotation.set(0, phiHdri - phiSun, 0);
       scene.backgroundRotation.set(0, phiHdri - phiSun, 0);
       scene.environmentIntensity = P.env; scene.backgroundIntensity = P.env;
+      // Metals get their own reference to the sky so the indoor ambient compensation below doesn't turn
+      // stainless steel and bronze black (a metal shows only what it reflects).
+      for (const m of METALS) { m.envMap = tex; m.envMapRotation.copy(scene.environmentRotation); m.needsUpdate = true; }
       if (old && old !== tex) old.dispose();
       setEnvReady((v) => v + 1);
     });
-    gl.toneMapping = THREE.ACESFilmicToneMapping;
     MATS.Lamp.emissiveIntensity = P.lights ? 6 : 0;
     return () => { alive = false; };
-  }, [P, sunDir, gl, scene]);
+  }, [P, sunDir, scene]);
+  useEffect(() => () => { scene.environment?.dispose(); scene.environment = scene.background = null; for (const m of METALS) m.envMap = null; }, [scene]);
 
-  // Path tracer (three-gpu-pathtracer, WebGL). Raster while moving, progressive path tracing when still.
+  useEffect(() => {
+    gl.toneMapping = new URLSearchParams(location.search).get('tm') === 'aces' ? THREE.ACESFilmicToneMapping : THREE.NeutralToneMapping;
+  }, [gl]);
+
+  // ---- Path tracer (three-gpu-pathtracer, WebGL): raster while moving, progressive path tracing when still --
   const pt = useMemo(() => {
     const p = new WebGLPathTracer(gl);
     p.bounces = 5; p.transmissiveBounces = 6; p.filterGlossyFactor = 0.5;
-    p.minSamples = 3; p.fadeDuration = 1400; p.renderDelay = 0; p.renderScale = 0.8;
+    p.minSamples = 3; p.fadeDuration = 900; p.renderDelay = 0; p.renderScale = 0.8;
     p.dynamicLowRes = false; p.tiles.set(1, 1);
     p.rasterizeSceneCallback = () => { p.__composer ? p.__composer.render() : gl.render(scene, camera); };
     // Edge-aware denoise on the accumulated image (three-gpu-pathtracer's DenoiseMaterial).
     const dq = new FullScreenQuad(new DenoiseMaterial({ map: null, blending: THREE.NoBlending, premultipliedAlpha: gl.getContextAttributes().premultipliedAlpha }));
     p.renderToCanvasCallback = (target, renderer, quad) => {
-      const m = dq.material;
-      // stronger smoothing while few samples have accumulated, relaxing as the image converges
-      const n = p.samples;
+      const m = dq.material, n = p.samples;
       m.sigma = n < 32 ? 8 : n < 128 ? 6 : 4; m.threshold = n < 32 ? 0.06 : n < 128 ? 0.04 : 0.025; m.kSigma = 1.0;
       m.opacity = quad.material.opacity;
       m.map = quad.material.map;
       const ac = renderer.autoClear; renderer.autoClear = false; dq.render(renderer); renderer.autoClear = ac;
     };
+    p.__dq = dq;
     return p;
-  }, [gl]);
-  useEffect(() => () => pt.dispose(), [pt]);
+  }, [gl, scene, camera]);
+  useEffect(() => () => { pt.dispose(); pt.__dq.material.dispose(); pt.__dq.dispose(); }, [pt]);
 
-  // Raster-only "light portals": soft area lights in every window opening, facing into the rooms, standing in for
-  // the sky light that the raster renderer cannot bounce. They are excluded from the path tracer (which computes
-  // the real daylight).
+  // ---- Raster-only window "light portals": soft area lights in every window opening, standing in for the sky
+  // light that raster cannot bounce. Always mounted (intensity animated) so the light count never changes and
+  // shaders never recompile mid-flight. Excluded from the path tracer, which computes the real daylight.
   const portals = useMemo(() => S.windows.map(([name, x1, y1, x2, y2, sill, head]) => {
     const [a, b, c, d] = norm([x1, y1, x2, y2]);
     const alongX = c - a >= d - b;
@@ -151,93 +187,314 @@ export function Scene({ S, stops, tRef, preset, realism, showRef, onActive, onSa
     const fx = alongX ? cx : nx > 0 ? c + 1 : a - 1, fy = alongX ? (ny > 0 ? d + 1 : b - 1) : cy;
     return { name, w: (alongX ? c - a : d - b) * CM, h: (head - sill) * CM, pos: [fx * CM, FLOOR_Y + ((sill + head) / 2) * CM, fy * CM], look: [(fx + nx * 100) * CM, FLOOR_Y + ((sill + head) / 2) * CM - 0.4, (fy + ny * 100) * CM] };
   }), [S]);
-  const portalRef = useRef();
-  useEffect(() => {
-    portalRef.current?.children.forEach((l, i) => l.lookAt(...portals[i].look));
-  }, [portals]);
+  useEffect(() => { portalRef.current?.children.forEach((l, i) => l.lookAt(...portals[i].look)); }, [portals]);
 
-  // Raster pipeline: N8AO ambient occlusion -> output (tone mapping + sRGB).
+  // ---- Raster pipeline: scene -> GTAO (ground-truth ambient occlusion) -> output (tone mapping + sRGB) ------
   const composer = useMemo(() => {
     const c = new EffectComposer(gl, new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4 }));
-    const ao = new N8AOPass(scene, camera, 1, 1);
-    Object.assign(ao.configuration, { aoRadius: 0.55, distanceFalloff: 0.35, intensity: 2.2, aoSamples: 16, denoiseSamples: 8, denoiseRadius: 10, halfRes: true, gammaCorrection: false, screenSpaceRadius: false });
+    c.addPass(new RenderPass(scene, camera));
+    const ao = new GTAOPass(scene, camera, 1, 1);
+    ao.output = GTAOPass.OUTPUT.Default;
+    ao.blendIntensity = 1;
+    ao.updateGtaoMaterial({ radius: 0.45, distanceExponent: 1.5, thickness: 1.2, scale: 1, samples: 12 });
+    ao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 6, rings: 2, samples: 12 });
     c.addPass(ao);
     c.addPass(new OutputPass());
     c.__ao = ao;
     return c;
   }, [gl, scene, camera]);
+  useEffect(() => { composer.__ao.enabled = Q.ao; }, [composer, Q]);
   useEffect(() => {
     const dpr = gl.getPixelRatio();
     composer.setPixelRatio(dpr);
     composer.setSize(size.width, size.height);
-  }, [composer, size, gl]);
-  useEffect(() => { pt.__composer = composer; return () => composer.dispose(); }, [composer, pt]);
+  }, [composer, size, gl, viewport.dpr]);
+  useEffect(() => { pt.__composer = composer; return () => { composer.__ao.dispose?.(); composer.dispose(); }; }, [composer, pt]);
 
-  const st = useRef({ cur: tRef.current, vel: 0, exp: 1, last: new THREE.Vector3(), lastT: new THREE.Vector3(), still: 0, ptKey: '', active: -1, samples: -1 });
+  // Shadow-map resolution per quality tier.
+  useEffect(() => {
+    const L = sunRef.current;
+    if (!L) return;
+    L.shadow.mapSize.set(Q.shadow, Q.shadow);
+    L.shadow.map?.dispose(); L.shadow.map = null;
+  }, [Q]);
+
+  // Shader warm-up: compile every program for the current lights before it is first needed on screen.
+  useEffect(() => {
+    if (!envReady) return;
+    const id = requestAnimationFrame(() => { (gl.compileAsync ? gl.compileAsync(scene, camera) : Promise.resolve(gl.compile(scene, camera))).catch(() => {}); });
+    return () => cancelAnimationFrame(id);
+  }, [envReady, S, preset, gl, scene, camera]);
+
+  // ---- Frame state ----------------------------------------------------------------------------------------
+  const st = useRef({ cur: tRef.current, vel: 0, exp: 1, last: new THREE.Vector3(), lastQ: new THREE.Quaternion(), still: 0, ptKey: '', active: -1, samples: -1,
+    blend: 1, fromPos: new THREE.Vector3(), fromQ: new THREE.Quaternion(), fromFov: 55, prevMode: mode,
+    walk: { x: 0, y: 0, yaw: 0, pitch: -0.05, vx: 0, vy: 0, room: null }, orbit: { tx: 0, ty: 1.2, tz: 0, r: 4, th: 0, ph: 1.2, dth: 0, dph: 0, dr: 0, box: null },
+    plan: { x: 4.54, z: 6.0, h: 24, dx: 0, dz: 0, dh: 0 }, ft: [], dpr: Math.min(Q.dprMax, window.devicePixelRatio || 1), busy: false });
   const eye = useMemo(() => new THREE.Vector3(), []), tgt = useMemo(() => new THREE.Vector3(), []);
   const lightsOn = P.lights;
 
-  useEffect(() => { st.current.ptKey = ''; }, [S, preset, envReady, showRef, size.width, size.height]);
-  useEffect(() => { window.__debug = { MATS, scene, pt, resetPT: () => { st.current.ptKey = ''; } }; }, [scene, pt]);
+  useEffect(() => { st.current.ptKey = ''; }, [S, preset, envReady, showRef, size.width, size.height, quality]);
+  useEffect(() => { window.__debug = { MATS, scene, pt, gl, composer, camera, st, resetPT: () => { st.current.ptKey = ''; } }; window.__cam = camera; }, [scene, pt, gl, composer, camera]);
 
-  useFrame((state, dt) => {
+  // ---- Mode switching: start a blend from the current camera pose and initialise the new controller.
+  // Layout effect: runs in the commit, before the next animation frame can render the new mode unblended. ----------
+  useLayoutEffect(() => {
     const s = st.current;
-    // Critically damped spring from scroll position to camera time: gentle acceleration and deceleration,
-    // never overshooting, independent of frame rate.
-    const w = 2.6;
-    let rem = Math.min(dt, 0.25);
-    while (rem > 1e-6) {
-      const h = Math.min(rem, 1 / 120);
-      const acc = w * w * (tRef.current - s.cur) - 2 * w * s.vel;
-      s.vel += acc * h; s.cur += s.vel * h; rem -= h;
+    const forced = (s.jumpNonce ?? 0) !== jump.nonce; // a room was picked (rail, plan label, option switch)
+    if (s.prevMode === mode && !forced) return;
+    s.prevMode = mode; s.jumpNonce = jump.nonce;
+    s.fromPos.copy(camera.position); s.fromQ.copy(camera.quaternion); s.fromFov = camera.fov;
+    s.blend = 0;
+    const stop = stops[Math.min(activeIdx, stops.length - 1)];
+    const dir = new THREE.Vector3(); camera.getWorldDirection(dir);
+    if (mode === 'walk') {
+      const indoors = !forced && camera.position.y < FLOOR_Y + 2.6 && camera.position.y > FLOOR_Y;
+      let px = camera.position.x / CM, py = camera.position.z / CM;
+      if (!indoors || !walkValid(walkMap, px, py)) {
+        const room = stop?.kind === 'room' ? stop : stops.find((x) => x.key === 'Living') ?? stops.find((x) => x.kind === 'room');
+        px = room.eye.x / CM; py = room.eye.z / CM;
+        dir.copy(room.target).sub(room.eye);
+      }
+      [px, py] = walkSpawn(walkMap, px, py);
+      Object.assign(s.walk, { x: px, y: py, vx: 0, vy: 0, yaw: Math.atan2(dir.x, -dir.z), pitch: THREE.MathUtils.clamp(Math.asin(THREE.MathUtils.clamp(dir.normalize().y, -1, 1)), -0.6, 0.6) });
+    } else if (mode === 'orbit') {
+      const O = s.orbit;
+      if (stop?.kind === 'room') {
+        const [a, b, c, d] = stop.rect;
+        Object.assign(O, { tx: ((a + c) / 2) * CM, ty: FLOOR_Y + 1.1, tz: ((b + d) / 2) * CM, box: [a + 18, b + 18, c - 18, d - 18], maxY: FLOOR_Y + (stop.height - 15) * CM, rMin: 0.4, rMax: Math.max(c - a, d - b) * CM * 0.75 });
+      } else {
+        Object.assign(O, { tx: 4.54, ty: FLOOR_Y, tz: 6.0, box: null, maxY: 200, rMin: 6, rMax: 60 });
+      }
+      const off = camera.position.clone().sub(new THREE.Vector3(O.tx, O.ty, O.tz));
+      O.r = THREE.MathUtils.clamp(off.length(), O.rMin, O.rMax);
+      O.th = Math.atan2(off.x, off.z); O.ph = THREE.MathUtils.clamp(Math.acos(THREE.MathUtils.clamp(off.y / Math.max(off.length(), 1e-3), -1, 1)), 0.15, Math.PI - 0.25);
+      O.dth = O.dph = O.dr = 0;
+    } else if (mode === 'plan') {
+      Object.assign(s.plan, { x: 4.54, z: 6.0, h: Math.max(16, 14 / Math.min(1, size.width / size.height) * 1.1), dx: 0, dz: 0, dh: 0 });
+    } else if (mode === 'tour') {
+      s.cur = tRef.current; s.vel = 0;
     }
-    if (Math.abs(tRef.current - s.cur) < 1.5e-3 && Math.abs(s.vel) < 6e-3) { s.cur = tRef.current; s.vel = 0; }
-    window.__camSettled = s.cur === tRef.current;
-    const r = sampleCamera(stops, s.cur, eye, tgt);
-    camera.position.copy(eye);
-    camera.up.set(0, 1, 0);
-    if (Math.abs(eye.x - tgt.x) < 1e-3 && Math.abs(eye.z - tgt.z) < 1e-3) tgt.z -= 1e-3;
-    camera.lookAt(tgt);
-    if (Math.abs(camera.fov - r.fov) > 1e-3) { camera.fov = r.fov; camera.updateProjectionMatrix(); }
-    if (r.active !== s.active) { s.active = r.active; onActive(r.active); }
+  }, [mode, jump.nonce]); // eslint-disable-line react-hooks/exhaustive-deps
 
-    // Cut-away: ceilings vanish when the camera rises above them; upper storeys only for the street shot.
-    const showCeil = eye.y < FLOOR_Y + 2.6;
-    const showUpper = eye.y < 9 && stops[r.active]?.kind === 'exterior' && s.cur < 0.9;
+  // ---- Pointer input for walk (look), orbit (rotate/zoom) and plan (pan/zoom) -----------------------------
+  useEffect(() => {
+    const el = gl.domElement;
+    if (mode === 'tour') return;
+    let drag = null;
+    const down = (e) => { drag = { x: e.clientX, y: e.clientY, id: e.pointerId }; el.setPointerCapture?.(e.pointerId); };
+    const up = (e) => { if (drag?.id === e.pointerId) drag = null; };
+    const move = (e) => {
+      if (!drag || drag.id !== e.pointerId) return;
+      const dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag.x = e.clientX; drag.y = e.clientY;
+      const s = st.current, k = 0.0042;
+      if (mode === 'walk') { s.walk.yaw += dx * k; s.walk.pitch = THREE.MathUtils.clamp(s.walk.pitch - dy * k, -1.0, 1.0); }
+      else if (mode === 'orbit') { s.orbit.dth -= dx * k * 1.2; s.orbit.dph -= dy * k * 1.2; }
+      else if (mode === 'plan') { const m = s.plan.h / size.height * 0.9; s.plan.dx -= dx * m; s.plan.dz -= dy * m; }
+    };
+    const wheel = (e) => {
+      e.preventDefault();
+      const s = st.current, d = THREE.MathUtils.clamp(e.deltaY, -60, 60) * 0.004;
+      if (mode === 'orbit') s.orbit.dr += d * s.orbit.r;
+      else if (mode === 'plan') s.plan.dh += d * s.plan.h;
+      else if (mode === 'walk') s.walk.wheel = (s.walk.wheel ?? 0) - d * 60; // wheel walks forward/back
+    };
+    el.addEventListener('pointerdown', down); window.addEventListener('pointerup', up); window.addEventListener('pointercancel', up);
+    window.addEventListener('pointermove', move); el.addEventListener('wheel', wheel, { passive: false });
+    el.style.touchAction = 'none'; el.style.cursor = mode === 'walk' ? 'grab' : mode === 'orbit' ? 'grab' : 'move';
+    return () => {
+      el.removeEventListener('pointerdown', down); window.removeEventListener('pointerup', up); window.removeEventListener('pointercancel', up);
+      window.removeEventListener('pointermove', move); el.removeEventListener('wheel', wheel);
+      el.style.touchAction = ''; el.style.cursor = '';
+    };
+  }, [mode, gl, size.height]);
+
+  // ---- Export: render one clean frame at an arbitrary resolution (raster or path traced) --------------------
+  useEffect(() => {
+    apiRef.current = {
+      maxSize: Math.min(gl.capabilities.maxTextureSize, gl.getContext().getParameter(gl.getContext().MAX_RENDERBUFFER_SIZE)),
+      async exportImage({ width, height, pathTraced = false, samples = 64, onProgress }) {
+        const s = st.current;
+        s.busy = true;
+        const prev = { dpr: gl.getPixelRatio(), w: size.width, h: size.height, aspect: camera.aspect, scale: pt.renderScale, tiles: pt.tiles.clone(), fade: pt.fadeDuration, min: pt.minSamples };
+        try {
+          // Everything loaded? (textures, HDRI, models)
+          for (let i = 0; i < 300 && (window.__pendingLoads ?? 0) > 0; i++) await new Promise((r) => setTimeout(r, 50));
+          gl.setPixelRatio(1); gl.setSize(width, height, false);
+          camera.aspect = width / height; camera.updateProjectionMatrix();
+          composer.setPixelRatio(1); composer.setSize(width, height);
+          const ao = composer.__ao.enabled; composer.__ao.enabled = true;
+          if (ceilRef.current) ceilRef.current.visible = camera.position.y < FLOOR_Y + 2.6;
+          let blob;
+          if (pathTraced) {
+            const pv = portalRef.current.visible, glazing = scene.getObjectByName('Glazing');
+            const envRaster = scene.environmentIntensity; scene.environmentIntensity = P.env;
+            portalRef.current.visible = false; if (glazing) glazing.visible = false;
+            PT_READ.on = true; pt.setScene(scene, camera); PT_READ.on = false;
+            portalRef.current.visible = pv; if (glazing) glazing.visible = true;
+            pt.renderScale = 1; pt.fadeDuration = 0; pt.minSamples = 0;
+            const tiles = width * height > 4e6 ? 3 : width * height > 2e6 ? 2 : 1;
+            pt.tiles.set(tiles, tiles); pt.reset();
+            const target = samples;
+            while (pt.samples < target) {
+              pt.renderSample();
+              onProgress?.(Math.min(1, pt.samples / target));
+              await new Promise((r) => setTimeout(r, 0)); // keep the page responsive; one tile per task
+            }
+            pt.renderSample(); // final draw to canvas (denoised)
+            blob = await new Promise((r) => gl.domElement.toBlob(r, 'image/png'));
+            scene.environmentIntensity = envRaster;
+          } else {
+            await (gl.compileAsync ? gl.compileAsync(scene, camera) : Promise.resolve());
+            composer.render(0); composer.render(0); // second pass: AO denoise history settled
+            onProgress?.(1);
+            blob = await new Promise((r) => { composer.render(0); gl.domElement.toBlob(r, 'image/png'); });
+          }
+          composer.__ao.enabled = ao;
+          return blob;
+        } finally {
+          gl.setPixelRatio(prev.dpr); gl.setSize(prev.w, prev.h, false);
+          camera.aspect = prev.aspect; camera.updateProjectionMatrix();
+          composer.setPixelRatio(prev.dpr); composer.setSize(prev.w, prev.h);
+          pt.renderScale = prev.scale; pt.tiles.copy(prev.tiles); pt.fadeDuration = prev.fade; pt.minSamples = prev.min;
+          s.ptKey = ''; s.busy = false;
+        }
+      },
+    };
+  }, [apiRef, gl, camera, composer, pt, scene, size, P]);
+
+  // ---- The single per-frame update (priority 1: we render manually) ----------------------------------------
+  useFrame((state, dtRaw) => {
+    const s = st.current;
+    if (s.busy) return;
+    const dt = Math.min(dtRaw, 0.1);
+
+    // 1. Controller for the current mode -> eye, tgt, fov
+    let fov = camera.fov, active = s.active < 0 ? 0 : s.active, ev = 1;
+    if (mode === 'tour') {
+      // Critically damped spring from scroll position to camera time: no overshoot, frame-rate independent,
+      // and interruptible (a reversal mid-flight simply re-targets the spring, the camera never jumps).
+      const w = reduced ? 9 : 3.6;
+      let rem = dt;
+      while (rem > 1e-6) {
+        const h = Math.min(rem, 1 / 240);
+        const acc = w * w * (tRef.current - s.cur) - 2 * w * s.vel;
+        s.vel += acc * h; s.cur += s.vel * h; rem -= h;
+      }
+      if (Math.abs(tRef.current - s.cur) < 1e-3 && Math.abs(s.vel) < 4e-3) { s.cur = tRef.current; s.vel = 0; }
+      const r = sampleCamera(stops, s.cur, eye, tgt, { reduced });
+      fov = r.fov; active = r.active; ev = r.ev;
+    } else if (mode === 'walk') {
+      const W = s.walk, k = walkKeys.current;
+      const fwd = (k.f ? 1 : 0) - (k.b ? 1 : 0) + (W.wheel ?? 0), side = (k.r ? 1 : 0) - (k.l ? 1 : 0);
+      W.wheel = (W.wheel ?? 0) * Math.exp(-dt * 6);
+      if (k.tl) W.yaw -= dt * 1.4; if (k.tr) W.yaw += dt * 1.4;
+      const speed = k.run ? 220 : 130; // cm/s (normal walking pace ~1.3 m/s)
+      const sx = Math.sin(W.yaw), sy = -Math.cos(W.yaw);
+      const wantX = (sx * fwd - sy * side) * speed, wantY = (sy * fwd + sx * side) * speed;
+      const a = 1 - Math.exp(-dt * 8); // smoothed acceleration / deceleration
+      W.vx += (wantX - W.vx) * a; W.vy += (wantY - W.vy) * a;
+      // axis-separated collision against walls, columns, windows and tall furniture
+      const nx = W.x + W.vx * dt; if (walkValid(walkMap, nx, W.y)) W.x = nx; else W.vx = 0;
+      const ny = W.y + W.vy * dt; if (walkValid(walkMap, W.x, ny)) W.y = ny; else W.vy = 0;
+      eye.set(W.x * CM, FLOOR_Y + EYE_WALK * CM, W.y * CM);
+      tgt.set(eye.x + Math.sin(W.yaw) * Math.cos(W.pitch), eye.y + Math.sin(W.pitch), eye.z - Math.cos(W.yaw) * Math.cos(W.pitch));
+      fov = 62;
+      const room = S.rooms.find(([, , , , rects]) => rects.some((r) => { const [p, q, s2, t2] = norm(r); return W.x >= p && W.x <= s2 && W.y >= q && W.y <= t2; }));
+      if (room && room[0] !== W.room) { W.room = room[0]; onWalkRoom?.(room[0]); }
+    } else if (mode === 'orbit') {
+      const O = s.orbit, damp = Math.exp(-dt * 7);
+      O.th += O.dth * (1 - damp); O.ph += O.dph * (1 - damp); O.r *= 1 + O.dr * (1 - damp);
+      O.dth *= damp; O.dph *= damp; O.dr *= damp;
+      O.ph = THREE.MathUtils.clamp(O.ph, 0.15, O.box ? Math.PI - 0.35 : 1.45);
+      O.r = THREE.MathUtils.clamp(O.r, O.rMin, O.rMax);
+      tgt.set(O.tx, O.ty, O.tz);
+      eye.set(O.tx + O.r * Math.sin(O.ph) * Math.sin(O.th), O.ty + O.r * Math.cos(O.ph), O.tz + O.r * Math.sin(O.ph) * Math.cos(O.th));
+      if (O.box) { // stay inside the room: no clipping through walls, floor or ceiling
+        eye.x = THREE.MathUtils.clamp(eye.x, O.box[0] * CM, O.box[2] * CM);
+        eye.z = THREE.MathUtils.clamp(eye.z, O.box[1] * CM, O.box[3] * CM);
+        eye.y = THREE.MathUtils.clamp(eye.y, FLOOR_Y + 0.3, O.maxY);
+      } else eye.y = Math.max(eye.y, 1.2);
+      fov = 55;
+    } else if (mode === 'plan') {
+      const Pp = s.plan, damp = Math.exp(-dt * 8);
+      Pp.x += Pp.dx * (1 - damp); Pp.z += Pp.dz * (1 - damp); Pp.h *= 1 + Pp.dh * (1 - damp);
+      Pp.dx *= damp; Pp.dz *= damp; Pp.dh *= damp;
+      Pp.h = THREE.MathUtils.clamp(Pp.h, 6, 60);
+      Pp.x = THREE.MathUtils.clamp(Pp.x, -4, 14); Pp.z = THREE.MathUtils.clamp(Pp.z, -4, 16);
+      eye.set(Pp.x, FLOOR_Y + Pp.h, Pp.z + 0.01); tgt.set(Pp.x, FLOOR_Y, Pp.z);
+      fov = 34;
+    }
+    if (Math.abs(eye.x - tgt.x) < 1e-4 && Math.abs(eye.z - tgt.z) < 1e-4) tgt.z -= 1e-3;
+
+    // 2. Apply, blending from the previous mode's pose so switching never jumps.
+    tmpObj.position.copy(eye); tmpObj.up.set(0, 1, 0); tmpObj.lookAt(tgt);
+    if (s.blend < 1) {
+      s.blend = Math.min(1, s.blend + dt / (reduced ? 0.01 : BLEND_S));
+      const k = s.blend * s.blend * (3 - 2 * s.blend);
+      camera.position.lerpVectors(s.fromPos, eye, k);
+      camera.quaternion.slerpQuaternions(s.fromQ, tmpObj.quaternion, k);
+      fov = THREE.MathUtils.lerp(s.fromFov, fov, k);
+    } else {
+      camera.position.copy(eye); camera.quaternion.copy(tmpObj.quaternion);
+    }
+    if (Math.abs(camera.fov - fov) > 1e-3) { camera.fov = fov; camera.updateProjectionMatrix(); }
+    window.__camSettled = mode !== 'tour' || s.cur === tRef.current;
+    if (mode === 'tour' && active !== s.active) { s.active = active; onActive(active); }
+    const ey = camera.position.y;
+
+    // 3. Cut-away: ceilings vanish above them; upper storeys only for the street shot.
+    const showCeil = ey < FLOOR_Y + 2.6 && mode !== 'plan';
+    const showUpper = ey < 9 && mode === 'tour' && stops[active]?.kind === 'exterior' && s.cur < 0.9;
     if (ceilRef.current) ceilRef.current.visible = showCeil;
     if (upperRef.current) upperRef.current.visible = showUpper;
-    // Interior exposure compensation (as an architectural photographer would). One exposure for raster and
-    // path tracing, eased over time, so nothing jumps when the path tracer takes over.
-    const inside = THREE.MathUtils.clamp((FLOOR_Y + 4.5 - eye.y) / 2.5, 0, 1);
-    const ev = Math.min(r.ev ?? 1, 2.2);
-    const targetExp = P.exposure * (1 + inside * P.interiorGain * 0.7) * (1 + inside * (ev - 1) * 0.6);
-    const willPT = realism && !showRef && s.still >= 0.6;
-    const goal = willPT ? targetExp : targetExp * (1 - inside * 0.55) / (1 + inside * 0.24 * (ev - 1));
+
+    // 4. Exposure: interior compensation (as an architectural photographer would); one exposure shared by raster
+    // and path tracing, eased over time so nothing jumps when the path tracer takes over.
+    const inside = THREE.MathUtils.clamp((FLOOR_Y + 4.5 - ey) / 2.5, 0, 1);
+    const evc = Math.min(ev, 2.2);
+    const targetExp = P.exposure * (1 + inside * P.interiorGain * 0.7) * (1 + inside * (evc - 1) * 0.6);
+    const willPT = realism && quality === 'high' && !showRef && s.still >= 0.6;
+    const goal = willPT ? targetExp : targetExp * (1 - inside * 0.55) / (1 + inside * 0.24 * (evc - 1));
     s.exp += (goal - s.exp) * (1 - Math.exp(-dt * 3));
     gl.toneMappingExposure = s.exp;
-    // Raster calibration: sky light indoors is mostly occluded, so the unshadowed environment term is scaled
-    // down and the window portals carry the daylight instead.
     scene.environmentIntensity = P.env * (1 - inside * 0.82);
-    if (portalRef.current) portalRef.current.visible = inside > 0.01;
+    for (const m of METALS) m.envMapIntensity = P.env * (1 - inside * 0.45);
+    const pI = P.portal * THREE.MathUtils.smoothstep(inside, 0, 0.4);
+    if (portalRef.current) for (const l of portalRef.current.children) l.intensity = pI;
 
-    // Sun shadow frustum: tight around the apartment indoors, wide outdoors.
+    // 5. Sun shadow frustum: tight around the apartment indoors, wide outdoors.
     const L = sunRef.current;
     if (L) {
       const ext = showCeil ? 14 : 70;
-      const c = new THREE.Vector3(454 * CM, FLOOR_Y, 600 * CM);
-      sunTarget.position.copy(c);
-      L.position.copy(c).addScaledVector(sunDir, 80);
+      sunTarget.position.set(454 * CM, FLOOR_Y, 600 * CM);
+      L.position.copy(sunTarget.position).addScaledVector(sunDir, 80);
       const cam = L.shadow.camera;
       if (cam.right !== ext) { cam.left = cam.bottom = -ext; cam.right = cam.top = ext; cam.updateProjectionMatrix(); }
     }
 
-    const moved = eye.distanceToSquared(s.last) > 1e-8 || tgt.distanceToSquared(s.lastT) > 1e-8;
-    s.last.copy(eye); s.lastT.copy(tgt);
+    // 6. Stillness detection -> path tracing
+    const moved = camera.position.distanceToSquared(s.last) > 1e-9 || 1 - Math.abs(camera.quaternion.dot(s.lastQ)) > 1e-9;
+    s.last.copy(camera.position); s.lastQ.copy(camera.quaternion);
     s.still = moved ? 0 : s.still + dt;
     if (moved) s.camDirty = true;
 
+    // 7. Adaptive resolution while moving: hold ~60 fps by trading pixel density, never below 1x.
+    if (moved) {
+      s.ft.push(dtRaw);
+      if (s.ft.length >= 45) {
+        const avg = s.ft.reduce((x, y) => x + y, 0) / s.ft.length; s.ft.length = 0;
+        const max = Math.min(Q.dprMax, window.devicePixelRatio || 1);
+        let d = s.dpr;
+        if (avg > 1 / 45 && d > 1) d = Math.max(1, d - 0.25);
+        else if (avg < 1 / 75 && d < max) d = Math.min(max, d + 0.25);
+        if (d !== s.dpr) { s.dpr = d; setDpr(d); }
+      }
+    } else s.ft.length = 0;
+    if (s.dpr > Q.dprMax) { s.dpr = Q.dprMax; setDpr(Q.dprMax); }
+
     const loading = (window.__pendingLoads ?? 0) > 0;
-    if (!realism || showRef || s.still < 0.6 || loading) {
+    if (!willPT || loading || s.blend < 1) {
       composer.render(dt);
       if (s.samples !== 0) { s.samples = 0; onSamples(0); }
       return;
@@ -246,8 +503,8 @@ export function Scene({ S, stops, tRef, preset, realism, showRef, onActive, onSa
     if (s.ptKey !== key) {
       const envRaster = scene.environmentIntensity;
       scene.environmentIntensity = P.env;
-      // Window panes are left out of the path-traced BVH (they would block next-event estimation of sun and sky);
-      // frames, sills and heads stay. The raster preview still shows the glass.
+      // Window panes are left out of the path-traced BVH (they would block next-event estimation of sun and
+      // sky); frames, sills and heads stay. The raster preview still shows the glass.
       const glazing = scene.getObjectByName('Glazing');
       const pv = portalRef.current?.visible;
       if (glazing) glazing.visible = false;
@@ -269,19 +526,21 @@ export function Scene({ S, stops, tRef, preset, realism, showRef, onActive, onSa
     if (n !== s.samples) { s.samples = n; onSamples(n); }
   }, 1);
 
-  useEffect(() => { onReady?.(); }, [onReady]);
+  const labels = useMemo(() => shell.labels.filter((l) => l.area > 1.2), [shell]);
 
   return (
     <>
       <directionalLight ref={sunRef} intensity={P.sun} color={preset === 'evening' ? '#ffb27a' : '#fff4e6'} castShadow={P.sun > 0}
-        shadow-mapSize={[2048, 2048]} shadow-radius={4} shadow-bias={-0.0004} shadow-normalBias={0.02} shadow-camera-near={1} shadow-camera-far={200} target={sunTarget} />
+        shadow-mapSize={[Q.shadow, Q.shadow]} shadow-bias={-0.0004} shadow-normalBias={0.02} shadow-camera-near={1} shadow-camera-far={200} target={sunTarget} />
       <primitive object={sunTarget} />
-      {lightsOn && furn.lights.map((l, i) => (
-        <pointLight key={l.name} position={[l.x * CM, FLOOR_Y + l.z * CM, l.y * CM]} intensity={l.kind === 'pendant' ? 14 : 9} distance={7} decay={2} color="#ffd8a8" />
-      ))}
+      <group ref={lampRef} name="Lamps">
+        {lightsOn && furn.lights.map((l) => (
+          <pointLight key={l.name} position={[l.x * CM, FLOOR_Y + l.z * CM, l.y * CM]} intensity={l.kind === 'pendant' ? 14 : 9} distance={7} decay={2} color={lampColor} />
+        ))}
+      </group>
       <group ref={portalRef} name="WindowPortals">
         {portals.map((p) => (
-          <rectAreaLight key={p.name} position={p.pos} width={p.w} height={p.h} intensity={P.portal} color={P.portalColor} />
+          <rectAreaLight key={p.name} position={p.pos} width={p.w} height={p.h} intensity={0} color={P.portalColor} />
         ))}
       </group>
       <group name="Apartment">
@@ -305,6 +564,13 @@ export function Scene({ S, stops, tRef, preset, realism, showRef, onActive, onSa
         <Merged list={site.trees} name="Trees" />
       </group>
       {showRef && <RefOverlay S={S} />}
+      {mode === 'plan' && labels.map((l) => (
+        <Html key={l.id} position={[l.x * CM, FLOOR_Y + 0.05, l.y * CM]} center zIndexRange={[3, 0]}>
+          <button className="plan-label" onClick={() => onPlanPick?.(l.id)}>
+            <b>{roomName(l.id, lang)}</b><small>{l.area.toFixed(1)} {lang === 'en' ? 'm²' : 'מ״ר'}</small>
+          </button>
+        </Html>
+      ))}
     </>
   );
 }

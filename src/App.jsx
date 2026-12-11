@@ -1,134 +1,394 @@
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Canvas } from '@react-three/fiber';
 import OPTIONS from './data/options.json';
-import { Scene, PRESETS } from './scene/Scene.jsx';
+import { Scene, PRESETS, QUALITY } from './scene/Scene.jsx';
 import { buildShell } from './lib/shell.js';
 import { buildStops } from './lib/tour.js';
-import { SITE_NOTES } from './lib/site.js';
 import { PLAN_UP_BEARING } from './lib/plan.js';
+import { FINISHES, DEFAULT_FINISHES, LIGHT_TEMPS, lampColor } from './lib/materials.js';
+import { LANGS, t as tr } from './lib/i18n.js';
 
 const params = new URLSearchParams(location.search);
 const IDS = ['A', 'B', 'C'];
+const MODES = ['tour', 'walk', 'orbit', 'plan'];
+const SUMMARY_EN = {
+  A: 'Main bedroom with en-suite, bedroom/study, service balcony',
+  B: 'Main bedroom to the east, bedroom 2, separate shower room',
+  C: 'Bedrooms to the north (service balcony enclosed as bedroom 3), living and kitchen to the south',
+};
+const EXPORT_EDGES = [1920, 2560, 3840, 5120, 7680];
+const ASPECTS = [['16:9', 16 / 9], ['3:2', 3 / 2], ['4:3', 4 / 3], ['1:1', 1], ['view', 0]];
+
+// Persisted preferences (per browser). URL parameters win over stored values.
+const STORE = 'hk14:v2';
+const stored = (() => { try { return JSON.parse(localStorage.getItem(STORE)) ?? {}; } catch { return {}; } })();
+const pick = (key, valid, fallback) => (valid(params.get(key)) ? params.get(key) : valid(stored[key]) ? stored[key] : fallback);
 
 export default function App() {
-  const [opt, setOpt] = useState(IDS.includes(params.get('option')) ? params.get('option') : 'A');
-  const [preset, setPreset] = useState(PRESETS[params.get('time')] ? params.get('time') : 'morning');
-  const [realism, setRealism] = useState(params.get('pt') !== '0');
+  const [opt, setOpt] = useState(() => pick('option', (v) => IDS.includes(v), 'A'));
+  const [preset, setPreset] = useState(() => pick('time', (v) => !!PRESETS[v], 'morning'));
+  const [lang, setLang] = useState(() => pick('lang', (v) => !!LANGS[v], 'he'));
+  const [quality, setQuality] = useState(() => pick('q', (v) => !!QUALITY[v], 'high'));
+  const [realism, setRealism] = useState(() => (params.has('pt') ? params.get('pt') !== '0' : stored.realism ?? true));
+  const [finishes, setFinishes] = useState(() => ({ ...DEFAULT_FINISHES, ...(stored.finishes ?? {}) }));
+  const [lightTemp, setLightTemp] = useState(() => (LIGHT_TEMPS.includes(stored.lightTemp) ? stored.lightTemp : 3000));
+  const [mode, setModeRaw] = useState(() => pick('mode', (v) => MODES.includes(v), 'tour'));
+  const [jump, setJump] = useState({ nonce: 0 });
   const [showRef, setShowRef] = useState(false);
   const [active, setActive] = useState(0);
   const [samples, setSamples] = useState(0);
-  const tRef = useRef(0);
-  const S = OPTIONS[opt];
-  const stops = useMemo(() => buildStops(S, buildShell(S).labels), [S]);
+  const [tab, setTab] = useState('view');
+  const [panelOpen, setPanelOpen] = useState(false);
+  const [exp, setExp] = useState({ edge: 3840, aspect: '16:9', pt: false, samples: 96, busy: false, progress: 0 });
+  const tRef = useRef(0), apiRef = useRef(null), walkKeys = useRef({}), scrollerRef = useRef(null);
+  const L = tr(lang);
+  const reduced = useMemo(() => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false, []);
+
+  const S = useMemo(() => ({ ...OPTIONS[opt], summaryEn: SUMMARY_EN[opt] }), [opt]);
+  const labels = useMemo(() => buildShell(S).labels, [S]);
+  const stops = useMemo(() => buildStops(S, labels, lang), [S, labels, lang]);
   const stop = stops[Math.min(active, stops.length - 1)];
 
-  const onScroll = useCallback(() => {
-    tRef.current = Math.min(stops.length - 1, window.scrollY / window.innerHeight);
-  }, [stops]);
   useEffect(() => {
-    onScroll();
-    window.addEventListener('scroll', onScroll, { passive: true });
-    return () => window.removeEventListener('scroll', onScroll);
-  }, [onScroll]);
+    try { localStorage.setItem(STORE, JSON.stringify({ option: opt, time: preset, lang, q: quality, realism, finishes, lightTemp, mode })); } catch { /* private mode */ }
+  }, [opt, preset, lang, quality, realism, finishes, lightTemp, mode]);
+  useLayoutEffect(() => { document.documentElement.lang = lang; document.documentElement.dir = LANGS[lang].dir; document.title = lang === 'en' ? 'HaKalir 14 – apartment tour' : 'הקליר 14 – סיור בדירה'; }, [lang]);
 
-  const goTo = (i, instant) => window.scrollTo({ top: i * window.innerHeight, behavior: instant ? 'instant' : 'smooth' });
+  // ---- Scroll -> tour time. One page per stop; the page height is measured from the layout (not innerHeight,
+  // which changes with mobile browser chrome), and a resize keeps the current stop instead of jumping. ------
+  const pageH = useCallback(() => (scrollerRef.current?.offsetHeight ?? window.innerHeight * stops.length) / stops.length, [stops.length]);
+  const onScroll = useCallback(() => {
+    if (mode !== 'tour') return;
+    tRef.current = Math.min(stops.length - 1, Math.max(0, window.scrollY / pageH()));
+    try { sessionStorage.setItem('hk14:t', String(tRef.current)); } catch { /* ignore */ }
+  }, [stops.length, pageH, mode]);
+  useEffect(() => {
+    window.addEventListener('scroll', onScroll, { passive: true });
+    let lastT = tRef.current;
+    const keep = () => { lastT = tRef.current; };
+    const onResize = () => { if (mode === 'tour') window.scrollTo({ top: lastT * pageH(), behavior: 'instant' }); };
+    window.addEventListener('scroll', keep, { passive: true });
+    window.addEventListener('resize', onResize);
+    return () => { window.removeEventListener('scroll', onScroll); window.removeEventListener('scroll', keep); window.removeEventListener('resize', onResize); };
+  }, [onScroll, pageH, mode]);
+  // Restore the tour position after a refresh (deterministic, independent of the browser's own restoration).
+  useLayoutEffect(() => {
+    if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
+    let t0 = 0;
+    try { t0 = Number(sessionStorage.getItem('hk14:t')) || 0; } catch { /* ignore */ }
+    t0 = Math.min(stops.length - 1, Math.max(0, Math.round(t0)));
+    tRef.current = t0; setActive(t0);
+    requestAnimationFrame(() => window.scrollTo({ top: t0 * pageH(), behavior: 'instant' }));
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const goTo = useCallback((i, instant) => {
+    if (mode !== 'tour') { setActive(i); setJump((j) => ({ nonce: j.nonce + 1 })); return; }
+    window.scrollTo({ top: i * pageH(), behavior: instant || reduced ? 'instant' : 'smooth' });
+  }, [mode, pageH, reduced]);
+
+  const setMode = useCallback((m) => {
+    setModeRaw((prev) => {
+      if (prev === m) return prev;
+      if (m === 'tour') requestAnimationFrame(() => { tRef.current = active; window.scrollTo({ top: active * pageH(), behavior: 'instant' }); });
+      return m;
+    });
+  }, [active, pageH]);
+  useLayoutEffect(() => { document.documentElement.classList.toggle('locked', mode !== 'tour'); }, [mode]);
+  useLayoutEffect(() => { document.documentElement.classList.toggle('panel-open', panelOpen); }, [panelOpen]);
 
   const switchOption = (id) => {
     if (id === opt) return;
     const key = stop?.key;
-    const next = buildStops(OPTIONS[id], buildShell(OPTIONS[id]).labels);
+    const next = buildStops(OPTIONS[id], buildShell(OPTIONS[id]).labels, lang);
     let i = next.findIndex((s) => s.key === key);
     if (i < 0) i = Math.min(active, next.length - 1);
-    setOpt(id);
-    requestAnimationFrame(() => { goTo(i, true); tRef.current = i; });
+    setOpt(id); setActive(i);
+    if (mode === 'tour') requestAnimationFrame(() => { window.scrollTo({ top: i * pageH(), behavior: 'instant' }); tRef.current = i; });
+    else setJump((j) => ({ nonce: j.nonce + 1 }));
   };
 
+  useEffect(() => { if (stop?.kind !== 'plan' && showRef) setShowRef(false); }, [stop, showRef]);
+
+  // ---- Keyboard: tour = next/previous stop; walk = WASD / arrows, Q/E turn, Shift run -----------------------
   useEffect(() => {
-    if (stop?.kind !== 'plan' && showRef) setShowRef(false);
-  }, [stop, showRef]);
+    const map = { KeyW: 'f', ArrowUp: 'f', KeyS: 'b', ArrowDown: 'b', KeyA: 'l', KeyD: 'r', ArrowLeft: 'tl', ArrowRight: 'tr', KeyQ: 'tl', KeyE: 'tr' };
+    const typing = (e) => /INPUT|SELECT|TEXTAREA/.test(e.target.tagName);
+    const down = (e) => {
+      if (typing(e)) return;
+      if (mode === 'walk' && (map[e.code] || e.key === 'Shift')) {
+        e.preventDefault();
+        if (map[e.code]) walkKeys.current[map[e.code]] = true;
+        if (e.key === 'Shift') walkKeys.current.run = true;
+      } else if (mode === 'tour' && ['ArrowDown', 'PageDown', 'ArrowUp', 'PageUp'].includes(e.key)) {
+        e.preventDefault();
+        const d = e.key === 'ArrowDown' || e.key === 'PageDown' ? 1 : -1;
+        goTo(Math.max(0, Math.min(stops.length - 1, Math.round(tRef.current) + d)));
+      } else if (e.key === 'Escape' && mode !== 'tour') setMode('tour');
+    };
+    const up = (e) => { if (map[e.code]) walkKeys.current[map[e.code]] = false; if (e.key === 'Shift') walkKeys.current.run = false; };
+    const blur = () => { walkKeys.current = {}; };
+    window.addEventListener('keydown', down); window.addEventListener('keyup', up); window.addEventListener('blur', blur);
+    return () => { window.removeEventListener('keydown', down); window.removeEventListener('keyup', up); window.removeEventListener('blur', blur); };
+  }, [mode, goTo, stops.length, setMode]);
+
+  const onPlanPick = useCallback((roomId) => {
+    const i = stops.findIndex((s) => s.room === roomId);
+    if (i < 0) return;
+    setActive(i); setJump((j) => ({ nonce: j.nonce + 1 })); setModeRaw('walk');
+  }, [stops]);
+  const onWalkRoom = useCallback((roomId) => { const i = stops.findIndex((s) => s.room === roomId); if (i >= 0) setActive(i); }, [stops]);
+
+  // ---- Export ------------------------------------------------------------------------------------------------
+  const exportSize = useMemo(() => {
+    const a = ASPECTS.find(([k]) => k === exp.aspect)[1] || window.innerWidth / window.innerHeight;
+    const w = a >= 1 ? exp.edge : Math.round(exp.edge * a), h = a >= 1 ? Math.round(exp.edge / a) : exp.edge;
+    return [w, h];
+  }, [exp.edge, exp.aspect]);
+  const doExport = async () => {
+    if (!apiRef.current || exp.busy) return;
+    const [width, height] = exportSize;
+    setExp((e) => ({ ...e, busy: true, progress: 0 }));
+    try {
+      const blob = await apiRef.current.exportImage({ width, height, pathTraced: exp.pt, samples: exp.samples, onProgress: (p) => setExp((e) => ({ ...e, progress: p })) });
+      if (!blob) throw new Error('empty image');
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `HaKalir14_Option${opt}_${stop?.key ?? 'view'}_${preset}_${width}x${height}${exp.pt ? '_pt' : ''}.png`;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+      window.__lastExport = { width, height, bytes: blob.size, type: blob.type };
+    } finally {
+      setExp((e) => ({ ...e, busy: false }));
+    }
+  };
 
   // Test hooks (Playwright)
   useEffect(() => {
-    window.__tour = { stops: stops.map((s) => s.key), option: opt, preset, samples, active, goTo: (i) => { goTo(i, true); tRef.current = i; } };
-  }, [stops, opt, preset, samples, active]);
+    window.__tour = { stops: stops.map((s) => s.key), option: opt, preset, samples, active, mode, lang, finishes,
+      goTo: (i) => { if (mode === 'tour') { window.scrollTo({ top: i * pageH(), behavior: 'instant' }); tRef.current = i; } else goTo(i); },
+      setMode, setFinish: (k, v) => setFinishes((f) => ({ ...f, [k]: v })), setLang, setOption: switchOption,
+      exportImage: (o) => apiRef.current.exportImage(o), maxExport: () => apiRef.current?.maxSize };
+  });
+
+  const dir = LANGS[lang].dir;
+  const maxSize = apiRef.current?.maxSize ?? 8192;
 
   return (
     <>
       <div className="stage" aria-hidden="true">
-        <Canvas shadows dpr={[1, 1.5]} gl={{ antialias: true, powerPreference: 'high-performance' }} camera={{ fov: 55, near: 0.05, far: 1500 }}>
+        <Canvas shadows dpr={[1, QUALITY[quality].dprMax]} gl={{ antialias: true, powerPreference: 'high-performance' }} camera={{ fov: 55, near: 0.05, far: 1500 }}>
           <Suspense fallback={null}>
-            <Scene S={S} stops={stops} tRef={tRef} preset={preset} realism={realism} showRef={showRef} onActive={setActive} onSamples={setSamples} />
+            <Scene S={S} stops={stops} tRef={tRef} preset={preset} realism={realism} quality={quality} mode={mode} jump={jump}
+              finishes={finishes} lightTemp={lightTemp} showRef={showRef} reduced={reduced} activeIdx={active} lang={lang}
+              onActive={setActive} onSamples={setSamples} onPlanPick={onPlanPick} apiRef={apiRef} walkKeys={walkKeys} onWalkRoom={onWalkRoom} />
           </Suspense>
         </Canvas>
       </div>
 
       <header className="bar">
         <div className="brand">
-          <h1>הקליר 14</h1>
-          <span>קומה א׳, תל אביב</span>
+          <h1>{L.brand}</h1>
+          <span>{L.place}</span>
         </div>
-        <nav className="options" aria-label="בחירת אופציה">
+        <nav className="options" aria-label={L.options}>
           {IDS.map((id) => (
-            <button key={id} className={id === opt ? 'on' : ''} onClick={() => switchOption(id)} aria-pressed={id === opt}>
+            <button key={id} className={id === opt ? 'on' : ''} onClick={() => switchOption(id)} aria-pressed={id === opt} title={lang === 'en' ? SUMMARY_EN[id] : OPTIONS[id].summary}>
               <b>{id}</b>
-              <small>{OPTIONS[id].summary}</small>
+              <small>{lang === 'en' ? SUMMARY_EN[id] : OPTIONS[id].summary}</small>
             </button>
           ))}
         </nav>
         <div className="tools">
-          <div className="seg" role="group" aria-label="שעה ביום">
-            {Object.entries(PRESETS).map(([k, p]) => (
-              <button key={k} className={k === preset ? 'on' : ''} onClick={() => setPreset(k)} aria-pressed={k === preset}>{p.label}</button>
+          <div className="seg" role="group" aria-label={L.lang}>
+            {Object.entries(LANGS).map(([k, v]) => (
+              <button key={k} className={k === lang ? 'on' : ''} onClick={() => setLang(k)} aria-pressed={k === lang} lang={k}>{v.label}</button>
             ))}
           </div>
-          <label className="switch">
-            <input type="checkbox" checked={realism} onChange={(e) => setRealism(e.target.checked)} />
-            <span>רינדור מציאותי</span>
-          </label>
+          <button className="panel-toggle" onClick={() => setPanelOpen((v) => !v)} aria-expanded={panelOpen} aria-controls="panel">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h14M3 10h14M3 15h14" /></svg>
+            <span>{L.panel}</span>
+          </button>
         </div>
       </header>
 
-      <ol className="rail" aria-label="חדרים">
+      <nav className="modes" aria-label={L.tabView}>
+        {MODES.map((m) => (
+          <button key={m} className={m === mode ? 'on' : ''} aria-pressed={m === mode} onClick={() => setMode(m)}>
+            {L[`mode${m[0].toUpperCase()}${m.slice(1)}`]}
+          </button>
+        ))}
+      </nav>
+
+      <ol className="rail" aria-label={L.rooms}>
         {stops.map((s, i) => (
           <li key={s.key} className={i === active ? 'on' : ''}>
-            <button onClick={() => goTo(i)}><span>{s.title}</span></button>
+            <button onClick={() => goTo(i)} aria-current={i === active ? 'step' : undefined}><span>{s.title}</span></button>
           </li>
         ))}
       </ol>
 
-      <section className="caption" key={`${opt}-${stop?.key}`} aria-live="polite">
+      <aside id="panel" className={`panel-ui ${panelOpen ? 'open' : ''}`} aria-label={L.panel} dir={dir}>
+        <div className="tabs" role="tablist">
+          {['view', 'finish', 'light', 'export', 'rooms'].map((k) => (
+            <button key={k} role="tab" aria-selected={tab === k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>
+              {L[`tab${k === 'finish' ? 'Finish' : k[0].toUpperCase() + k.slice(1)}`]}
+            </button>
+          ))}
+          <button className="close" onClick={() => setPanelOpen(false)} aria-label={L.close}>×</button>
+        </div>
+
+        {tab === 'view' && (
+          <section className="pane">
+            <h3>{L.quality}</h3>
+            <div className="seg wide">
+              {Object.keys(QUALITY).map((k) => (
+                <button key={k} className={k === quality ? 'on' : ''} aria-pressed={k === quality} onClick={() => setQuality(k)}>{k === 'high' ? L.qHigh : L.qPerf}</button>
+              ))}
+            </div>
+            <label className="switch">
+              <input type="checkbox" checked={realism} disabled={quality !== 'high'} onChange={(e) => setRealism(e.target.checked)} />
+              <span>{L.realism}</span>
+            </label>
+            <p className="hint-line">{L[`mode${mode[0].toUpperCase()}${mode.slice(1)}Hint`]}</p>
+            <details className="assume">
+              <summary>{L.assumptions}</summary>
+              <ul>{L.assumptionsList.map((a) => <li key={a}>{a}</li>)}</ul>
+            </details>
+          </section>
+        )}
+
+        {tab === 'finish' && (
+          <section className="pane">
+            <p className="note">{L.finishesNote}</p>
+            {Object.entries(FINISHES).map(([slot, f]) => (
+              <fieldset key={slot} className="finish">
+                <legend>{f.label[lang]}</legend>
+                <div className="swatches">
+                  {f.options.map((o) => (
+                    <button key={o.key} className={`sw ${finishes[slot] === o.key ? 'on' : ''}`} aria-pressed={finishes[slot] === o.key}
+                      onClick={() => setFinishes((fs) => ({ ...fs, [slot]: o.key }))} title={o.label[lang]}>
+                      <i style={{ background: o.color === '#ffffff' ? swatchFor(o) : o.color }} />
+                      <span>{o.label[lang]}</span>
+                      {o.src !== 'alt' && <em>{o.src === 'board' ? L.fromBoard : o.src === 'parquet' ? L.parquetOpt : lang === 'en' ? 'Plan' : 'תוכנית'}</em>}
+                    </button>
+                  ))}
+                </div>
+              </fieldset>
+            ))}
+            <button className="ghost" onClick={() => setFinishes({ ...DEFAULT_FINISHES })}>{L.reset}</button>
+          </section>
+        )}
+
+        {tab === 'light' && (
+          <section className="pane">
+            <h3>{L.time}</h3>
+            <div className="seg wide" role="group" aria-label={L.time}>
+              {Object.keys(PRESETS).map((k) => (
+                <button key={k} className={k === preset ? 'on' : ''} onClick={() => setPreset(k)} aria-pressed={k === preset}>{L[k]}</button>
+              ))}
+            </div>
+            <h3>{L.lightTemp}</h3>
+            <div className="seg wide">
+              {LIGHT_TEMPS.map((k) => (
+                <button key={k} className={k === lightTemp ? 'on' : ''} aria-pressed={k === lightTemp} onClick={() => setLightTemp(k)}>
+                  <i className="dot" style={{ background: `#${lampColor(k).getHexString()}` }} />{k}K
+                </button>
+              ))}
+            </div>
+            <p className="note">{L.lightNote}</p>
+          </section>
+        )}
+
+        {tab === 'export' && (
+          <section className="pane">
+            <h3>{L.exportTitle}</h3>
+            <div className="seg wide">
+              {EXPORT_EDGES.map((e) => (
+                <button key={e} disabled={e > maxSize} className={e === exp.edge ? 'on' : ''} aria-pressed={e === exp.edge} onClick={() => setExp((x) => ({ ...x, edge: e }))}>
+                  {e === 1920 ? 'FHD' : e === 2560 ? 'QHD' : e === 3840 ? '4K' : e === 5120 ? '5K' : '8K'}
+                </button>
+              ))}
+            </div>
+            <div className="seg wide">
+              {ASPECTS.map(([k]) => (
+                <button key={k} className={k === exp.aspect ? 'on' : ''} aria-pressed={k === exp.aspect} onClick={() => setExp((x) => ({ ...x, aspect: k }))}>{k === 'view' ? (lang === 'en' ? 'Screen' : 'מסך') : k}</button>
+              ))}
+            </div>
+            <p className="dims" dir="ltr">{exportSize[0]} × {exportSize[1]} px</p>
+            <label className="switch">
+              <input type="checkbox" checked={exp.pt} onChange={(e) => setExp((x) => ({ ...x, pt: e.target.checked }))} />
+              <span>{L.exportPT}</span>
+            </label>
+            {exp.pt && (
+              <label className="range">
+                <span>{L.exportSamples}: {exp.samples}</span>
+                <input type="range" min="32" max="512" step="32" value={exp.samples} onChange={(e) => setExp((x) => ({ ...x, samples: Number(e.target.value) }))} />
+              </label>
+            )}
+            <button className="primary" onClick={doExport} disabled={exp.busy}>{exp.busy ? `${L.exporting} ${Math.round(exp.progress * 100)}%` : L.exportBtn}</button>
+            <p className="note">{L.exportNote}</p>
+          </section>
+        )}
+
+        {tab === 'rooms' && (
+          <section className="pane">
+            <ol className="room-list">
+              {stops.map((s, i) => (
+                <li key={s.key}><button className={i === active ? 'on' : ''} onClick={() => goTo(i)}>{s.title}</button></li>
+              ))}
+            </ol>
+          </section>
+        )}
+      </aside>
+
+      <section className="caption" key={`${opt}-${stop?.key}-${lang}`} aria-live="polite">
         <h2>{stop?.title}</h2>
         <p className="sub">{stop?.sub}</p>
         <dl>
           {stop?.facts.map(([k, v]) => (<div key={k}><dt>{k}</dt><dd>{v}</dd></div>))}
         </dl>
-        {stop?.kind === 'plan' && (
-          <button className="ghost" onClick={() => setShowRef((v) => !v)} aria-pressed={showRef}>
-            {showRef ? 'הסתר את השרטוט המקורי' : 'הנח את השרטוט המקורי מעל המודל'}
-          </button>
+        {stop?.kind === 'plan' && mode === 'tour' && (
+          <button className="ghost" onClick={() => setShowRef((v) => !v)} aria-pressed={showRef}>{showRef ? L.hideRef : L.showRef}</button>
         )}
         {stop?.key === 'street' && (
-          <ul className="notes">{Object.values(SITE_NOTES).map((n) => <li key={n}>{n}</li>)}</ul>
+          <ul className="notes">{L.siteNotes.map((n) => <li key={n}>{n}</li>)}</ul>
         )}
       </section>
 
       <footer className="status">
-        <svg className="north" viewBox="-20 -20 40 40" style={{ transform: `rotate(${-PLAN_UP_BEARING}deg)` }} aria-label="חץ צפון">
+        <svg className="north" viewBox="-20 -20 40 40" style={{ transform: `rotate(${-PLAN_UP_BEARING}deg)` }} role="img" aria-label={L.north}>
           <circle r="17" />
           <path d="M0 -15 L5 6 L0 2 L-5 6 Z" />
           <text y="-21" textAnchor="middle">N</text>
         </svg>
         <div>
-          {realism ? (samples > 0 ? <span>Path tracing: {samples} דגימות</span> : <span>עצור את הגלילה לרינדור מציאותי</span>) : <span>מצב מהיר</span>}
-          {realism && <i style={{ width: `${Math.min(100, samples / 3)}%` }} />}
+          <span>{mode !== 'tour' ? L[`mode${mode[0].toUpperCase()}${mode.slice(1)}Hint`] : realism && quality === 'high' ? (samples > 0 ? L.tracing(samples) : L.stopToTrace) : L.fast}</span>
+          {realism && quality === 'high' && <i style={{ width: `${Math.min(100, samples / 3)}%` }} />}
         </div>
       </footer>
 
-      {active === 0 && <div className="hint">גללו למטה כדי להיכנס לדירה</div>}
+      {mode === 'walk' && (
+        <div className="walkpad" aria-label={L.walkPad}>
+          {[['tl', '↺'], ['f', '▲'], ['tr', '↻'], ['l', '◀'], ['b', '▼'], ['r', '▶']].map(([k, g]) => (
+            <button key={k} className={`wp-${k}`} aria-label={k}
+              onPointerDown={(e) => { e.currentTarget.setPointerCapture(e.pointerId); walkKeys.current[k] = true; }}
+              onPointerUp={() => { walkKeys.current[k] = false; }} onPointerCancel={() => { walkKeys.current[k] = false; }}>{g}</button>
+          ))}
+        </div>
+      )}
 
-      <main className="scroller" style={{ height: `${stops.length * 100}vh` }}>
+      {active === 0 && mode === 'tour' && <div className="hint">{L.scrollHint}</div>}
+      {exp.busy && <div className="busy" role="status"><span>{L.exporting} {Math.round(exp.progress * 100)}%</span></div>}
+
+      <main ref={scrollerRef} className="scroller" style={{ height: `${stops.length * 100}vh` }}>
         {stops.map((s) => <div key={s.key} className="panel" />)}
       </main>
     </>
   );
+}
+
+// Swatch for textured finishes whose base colour is white (the texture carries the colour).
+function swatchFor(o) {
+  return { terrazzo: 'radial-gradient(circle at 30% 30%, #8f8f8c 1px, transparent 2px) 0 0/6px 6px, #cfcfcc', oakFloor: 'linear-gradient(90deg,#c9a47a,#b88d5e 40%,#caa57c)',
+    oak: 'linear-gradient(90deg,#c69f74,#b38a5c 45%,#c8a277)', birch: 'linear-gradient(90deg,#e4c99c,#d9bb88 50%,#e6cda2)', marble: 'linear-gradient(135deg,#f2f0ec,#dcd9d3 60%,#f4f2ee)' }[o.tex] ?? '#ddd';
 }

@@ -1,55 +1,67 @@
 import * as THREE from 'three';
 
-// PBR texture sets: Poly Haven (CC0). `size` = real-world tile size in metres (geometry UVs are in metres).
+// PBR texture sets: Poly Haven (CC0). `size` = real-world tile size in metres (geometry UVs are in metres, so every
+// texture keeps its physical scale whatever the size of the surface).
 export const TEXSETS = {
-  terrazzo: { id: 'terrazzo_tiles', size: 1.2, label: 'טרצו' },
-  oakFloor: { id: 'wood_floor', size: 2.0, label: 'פרקט אלון' },
-  oak: { id: 'oak_veneer_01', size: 1.0, label: 'פורניר אלון' },
-  plaster: { id: 'painted_plaster_wall', size: 2.0, label: 'טיח צבוע' },
-  linen: { id: 'rough_linen', size: 0.4, label: 'פשתן' },
-  fabric: { id: 'fabric_pattern_07', size: 0.5, label: 'אריג' },
-  leather: { id: 'fabric_leather_02', size: 0.6, label: 'עור' },
-  marble: { id: 'marble_01', size: 1.0, label: 'שיש' },
-  tile: { id: 'floor_tiles_02', size: 1.2, label: 'אריחים' },
-  carpet: { id: 'dirty_carpet', size: 1.0, label: 'שטיח' },
-  asphalt: { id: 'asphalt_02', size: 4.0, label: 'אספלט' },
-  paving: { id: 'rectangular_paving', size: 2.0, label: 'מרצפות' },
-  facade: { id: 'grey_plaster', size: 3.0, label: 'טיח חוץ' },
+  // The board asks for small *greyish* terrazzo; the CC0 scan is warm brown, so its colour map is converted to grey on load.
+  terrazzo: { id: 'terrazzo_tiles', size: 1.2, filter: 'grayscale(1) brightness(1.45) contrast(0.9)' },
+  oakFloor: { id: 'wood_floor', size: 2.0 },
+  oak: { id: 'oak_veneer_01', size: 1.0 },
+  birch: { id: 'plywood', size: 1.2, filter: 'brightness(1.5) saturate(0.75)' }, // board: pale birch; the scan is darker
+  plaster: { id: 'painted_plaster_wall', size: 2.0 },
+  linen: { id: 'rough_linen', size: 0.4 },
+  fabric: { id: 'fabric_pattern_07', size: 0.5 },
+  leather: { id: 'fabric_leather_02', size: 0.6 },
+  marble: { id: 'marble_01', size: 1.0 },
+  tile: { id: 'floor_tiles_02', size: 1.2 },
+  carpet: { id: 'dirty_carpet', size: 1.0 },
+  asphalt: { id: 'asphalt_02', size: 4.0 },
+  paving: { id: 'rectangular_paving', size: 2.0 },
+  facade: { id: 'grey_plaster', size: 3.0 },
 };
 
 const loader = new THREE.TextureLoader();
 const texCache = new Map();
-function loadMap(id, kind, srgb) {
-  const key = `${id}/${kind}`;
+export const TEX_OPTS = { anisotropy: 8 };
+function loadMap(id, kind, srgb, filter) {
+  const key = `${id}/${kind}/${filter ?? ''}`;
   if (texCache.has(key)) return texCache.get(key);
-  const t = loader.load(`/assets/textures/${id}/${kind}.jpg`, () => onTexLoaded());
+  const t = loader.load(`/assets/textures/${id}/${kind}.jpg`, filter ? (tex) => {
+    // Colour correction in a canvas; clones share `source`, so every user of the map gets the corrected image.
+    const img = tex.image, c = document.createElement('canvas');
+    c.width = img.width; c.height = img.height;
+    const ctx = c.getContext('2d'); ctx.filter = filter; ctx.drawImage(img, 0, 0);
+    tex.source.data = c; tex.source.needsUpdate = true;
+  } : undefined, undefined, () => {
+    // Missing file: neutral 1×1 stand-in (white albedo/roughness, flat normal) so the material keeps its base colour.
+    const c = document.createElement('canvas'); c.width = c.height = 1;
+    const ctx = c.getContext('2d'); ctx.fillStyle = kind === 'nor' ? '#8080ff' : '#ffffff'; ctx.fillRect(0, 0, 1, 1);
+    t.source.data = c; t.source.needsUpdate = true;
+  });
   t.wrapS = t.wrapT = THREE.RepeatWrapping;
-  t.anisotropy = 8;
+  t.anisotropy = TEX_OPTS.anisotropy;
   if (srgb) t.colorSpace = THREE.SRGBColorSpace;
   texCache.set(key, t);
   return t;
 }
-let pending = 0;
-const texListeners = new Set();
-function onTexLoaded() {
-  pending = Math.max(0, pending - 1);
-  texListeners.forEach((f) => f());
+// Raise texture filtering to what the GPU supports (called once the renderer exists).
+export function setMaxAnisotropy(n) {
+  TEX_OPTS.anisotropy = n;
+  for (const m of Object.values(MATS)) for (const k of ['map', 'normalMap', 'roughnessMap']) if (m[k]) { m[k].anisotropy = n; m[k].needsUpdate = true; }
 }
-export const onTexturesChanged = (f) => (texListeners.add(f), () => texListeners.delete(f));
 
 function texturize(mat, setKey, { normal = 1, rough = true, diffuse = true } = {}) {
+  // Each material owns clones of the cached textures (own repeat); dispose the previous clones on swap.
+  for (const k of ['map', 'normalMap', 'roughnessMap']) if (mat[k]) { mat[k].dispose(); mat[k] = null; }
   const set = TEXSETS[setKey];
-  if (!set) {
-    mat.map = mat.normalMap = mat.roughnessMap = null;
-    mat.needsUpdate = true;
-    return mat;
+  if (set) {
+    const rep = 1 / set.size;
+    mat.map = diffuse ? loadMap(set.id, 'diff', true, set.filter).clone() : null;
+    mat.normalMap = loadMap(set.id, 'nor', false).clone();
+    mat.roughnessMap = rough ? loadMap(set.id, 'rough', false).clone() : null;
+    for (const t of [mat.map, mat.normalMap, mat.roughnessMap]) if (t) { t.repeat.set(rep, rep); t.anisotropy = TEX_OPTS.anisotropy; }
+    mat.normalScale = new THREE.Vector2(normal, normal);
   }
-  const rep = 1 / set.size;
-  mat.map = diffuse ? loadMap(set.id, 'diff', true).clone() : null;
-  mat.normalMap = loadMap(set.id, 'nor', false).clone();
-  mat.roughnessMap = rough ? loadMap(set.id, 'rough', false).clone() : null;
-  for (const t of [mat.map, mat.normalMap, mat.roughnessMap]) if (t) t.repeat.set(rep, rep);
-  mat.normalScale = new THREE.Vector2(normal, normal);
   mat.needsUpdate = true;
   return mat;
 }
@@ -67,22 +79,24 @@ const glassy = (m, transmission, ior) => {
 };
 
 // One shared material per spec material name, so edits propagate to every mesh and to the path tracer.
+// Roughness values are typical measured ranges for the finish (matte paint ~0.9, honed terrazzo ~0.4–0.5,
+// oiled oak ~0.5–0.6, brushed stainless ~0.3–0.4, glazed ceramic ~0.1–0.2).
 export const MATS = {
-  Plaster: texturize(std({ color: '#f3f1ec', roughness: 0.9 }), 'plaster', { normal: 0.25, diffuse: false }),
+  Plaster: texturize(std({ color: '#ebe2d4', roughness: 0.92 }), 'plaster', { normal: 0.25, diffuse: false }),
   Concrete: texturize(std({ color: '#c9c5bc', roughness: 0.95 }), 'facade', { normal: 0.6, diffuse: false }),
   Terrazzo: texturize(std({ color: '#ffffff', roughness: 0.45 }), 'terrazzo', { normal: 0.4 }),
   OakFloor: texturize(std({ color: '#ffffff', roughness: 0.55 }), 'oakFloor', { normal: 0.6 }),
-  Tile: texturize(std({ color: '#e9e6df', roughness: 0.35 }), 'tile', { normal: 0.5 }),
+  Tile: texturize(std({ color: '#e9e6df', roughness: 0.3 }), 'tile', { normal: 0.5 }),
   Oak: texturize(std({ color: '#ffffff', roughness: 0.55 }), 'oak', { normal: 0.3 }),
-  Birch: std({ color: '#e6ddcc', roughness: 0.6 }),
-  Steel: std({ color: '#c8c8c4', metalness: 0.9, roughness: 0.28 }),
-  Fabric: texturize(std({ color: '#8d8a82', roughness: 0.95 }), 'linen', { normal: 0.8, diffuse: false }),
+  Birch: texturize(std({ color: '#ffffff', roughness: 0.6 }), 'birch', { normal: 0.25 }),
+  Steel: std({ color: '#c4c4c0', metalness: 1, roughness: 0.34 }),
+  Fabric: texturize(std({ color: '#8e4632', roughness: 0.95 }), 'linen', { normal: 0.8, diffuse: false }),
   Linen: texturize(std({ color: '#e7e1d5', roughness: 0.95 }), 'linen', { normal: 0.6, diffuse: false }),
   Sheer: glassy(std({ color: '#f6f3ec', roughness: 0.95, transparent: true, opacity: 0.55, side: 2, depthWrite: false }), 0.6, 1.0),
-  White: std({ color: '#f7f7f4', roughness: 0.12 }),
+  White: std({ color: '#f4f4f1', roughness: 0.14 }),
   Black: std({ color: '#1d1d1d', roughness: 0.45 }),
-  Bronze: std({ color: '#5a4a38', metalness: 0.8, roughness: 0.4 }),
-  Glass: glassy(std({ color: '#ffffff', metalness: 0, roughness: 0.02, transparent: true, opacity: 0.12, depthWrite: false }), 1.0, 1.5),
+  Bronze: std({ color: '#6a4d33', metalness: 0.85, roughness: 0.38 }),
+  Glass: glassy(std({ color: '#ffffff', metalness: 0, roughness: 0.02, transparent: true, opacity: 0.1, depthWrite: false }), 1.0, 1.5),
   Rug: texturize(std({ color: '#cfc6b4', roughness: 1 }), 'carpet', { normal: 0.4 }),
   Stone: texturize(std({ color: '#ffffff', roughness: 0.3 }), 'marble', { normal: 0.2 }),
   Pot: std({ color: '#a86d4c', roughness: 0.85 }),
@@ -102,81 +116,119 @@ MATS.Glass.side = THREE.DoubleSide;
 
 export const ROOM_FLOOR_MAT = { terrazzo: 'Terrazzo', oak: 'OakFloor', tile: 'Tile' };
 
-// Editable "finishes" exposed in the UI. Each maps to a shared material.
+// Editable finishes. `src`: 'board' = Levinberg Architects material board (ת״א deck p. 17), 'parquet' = the deck's
+// parquet option (p. 22), 'plan' = finish given in the plan data, 'alt' = comparison only (not selected).
+// Colours of board items are matched by eye from the board photograph: approximate, not manufacturer colours.
+// No product codes are given because no products have been specified.
 export const FINISHES = {
   walls: {
-    label: 'קירות', mat: 'Plaster',
+    label: { he: 'קירות', en: 'Walls' }, mat: 'Plaster',
     options: [
-      { key: 'white', label: 'לבן גיר', color: '#f1eee8' },
-      { key: 'sand', label: 'חול', color: '#e7dccb' },
-      { key: 'sage', label: 'מרווה', color: '#d5d9cb' },
-      { key: 'clay', label: 'חימר', color: '#d9c1ad' },
-      { key: 'blue', label: 'כחול תריס', color: '#c9d4dc' },
+      { key: 'mineral', src: 'board', label: { he: 'טיח מינרלי חם', en: 'Warm mineral plaster' }, color: '#ebe2d4' },
+      { key: 'white', src: 'alt', label: { he: 'לבן גיר', en: 'Chalk white' }, color: '#f3f1ec' },
+      { key: 'sand', src: 'alt', label: { he: 'חול', en: 'Sand' }, color: '#e2d3bd' },
+      { key: 'sage', src: 'alt', label: { he: 'מרווה', en: 'Sage' }, color: '#d5d9cb' },
+      { key: 'grey', src: 'alt', label: { he: 'אפור בהיר', en: 'Light grey' }, color: '#d9d9d6' },
     ],
   },
   publicFloor: {
-    label: 'ריצוף ציבורי', mat: 'Terrazzo', swap: true,
+    label: { he: 'ריצוף סלון/מטבח', en: 'Living & kitchen floor' }, mat: 'Terrazzo', swap: true,
     options: [
-      { key: 'terrazzo', label: 'טרצו', tex: 'terrazzo', color: '#ffffff', roughness: 0.5 },
-      { key: 'oak', label: 'פרקט אלון', tex: 'oakFloor', color: '#ffffff', roughness: 0.6 },
-      { key: 'marble', label: 'שיש', tex: 'marble', color: '#ffffff', roughness: 0.25 },
-      { key: 'microcement', label: 'מיקרוטופינג', tex: 'facade', color: '#c9c4ba', roughness: 0.7 },
+      { key: 'terrazzo', src: 'board', label: { he: 'טרצו קטן אפרפר', en: 'Small grey terrazzo' }, tex: 'terrazzo', color: '#ffffff', roughness: 0.45, normal: 0.4 },
+      { key: 'oak', src: 'parquet', label: { he: 'פרקט אלון', en: 'Oak parquet' }, tex: 'oakFloor', color: '#ffffff', roughness: 0.55, normal: 0.6 },
+      { key: 'microcement', src: 'alt', label: { he: 'מיקרוטופינג', en: 'Microcement' }, tex: 'facade', color: '#c9c4ba', roughness: 0.7, normal: 0.3 },
+      { key: 'marble', src: 'alt', label: { he: 'שיש', en: 'Marble' }, tex: 'marble', color: '#ffffff', roughness: 0.25, normal: 0.2 },
     ],
   },
   bedroomFloor: {
-    label: 'ריצוף חדרים', mat: 'OakFloor', swap: true,
+    label: { he: 'ריצוף חדרי שינה', en: 'Bedroom floor' }, mat: 'OakFloor', swap: true,
     options: [
-      { key: 'oak', label: 'פרקט אלון', tex: 'oakFloor', color: '#ffffff', roughness: 0.6 },
-      { key: 'smoked', label: 'אלון מעושן', tex: 'oakFloor', color: '#8d7a66', roughness: 0.55 },
-      { key: 'terrazzo', label: 'טרצו', tex: 'terrazzo', color: '#ffffff', roughness: 0.5 },
-      { key: 'carpet', label: 'שטיח מקיר לקיר', tex: 'carpet', color: '#cfc6b4', roughness: 1 },
-    ],
-  },
-  wood: {
-    label: 'עץ ריהוט', mat: 'Oak',
-    options: [
-      { key: 'natural', label: 'אלון טבעי', color: '#ffffff' },
-      { key: 'smoked', label: 'אלון מעושן', color: '#7b6551' },
-      { key: 'white', label: 'אלון מולבן', color: '#f1e9dc' },
-      { key: 'walnut', label: 'אגוז', color: '#6e4b34' },
+      { key: 'oak', src: 'plan', label: { he: 'פרקט אלון', en: 'Oak parquet' }, tex: 'oakFloor', color: '#ffffff', roughness: 0.55, normal: 0.6 },
+      { key: 'terrazzo', src: 'alt', label: { he: 'טרצו', en: 'Terrazzo' }, tex: 'terrazzo', color: '#ffffff', roughness: 0.45, normal: 0.4 },
+      { key: 'smoked', src: 'alt', label: { he: 'אלון מעושן', en: 'Smoked oak' }, tex: 'oakFloor', color: '#8d7a66', roughness: 0.55, normal: 0.6 },
+      { key: 'carpet', src: 'alt', label: { he: 'שטיח מקיר לקיר', en: 'Wall-to-wall carpet' }, tex: 'carpet', color: '#cfc6b4', roughness: 1, normal: 0.4 },
     ],
   },
   cabinets: {
-    label: 'חזיתות ארונות', mat: 'Birch',
+    label: { he: 'ארונות ומטבח', en: 'Kitchen & joinery' }, mat: 'Birch', swap: true,
     options: [
-      { key: 'birch', label: 'ליבנה', color: '#e6ddcc' },
-      { key: 'olive', label: 'זית', color: '#7d7f62' },
-      { key: 'ink', label: 'דיו', color: '#2f3a42' },
-      { key: 'white', label: 'לבן מט', color: '#efede8' },
-    ],
-  },
-  upholstery: {
-    label: 'ריפוד ספה', mat: 'Fabric', swap: true,
-    options: [
-      { key: 'stone', label: 'אריג אבן', tex: 'fabric', color: '#8d8a82', roughness: 0.95 },
-      { key: 'rust', label: 'חלודה', tex: 'linen', color: '#a35b3a', roughness: 0.95 },
-      { key: 'linen', label: 'פשתן בהיר', tex: 'linen', color: '#e2dbcc', roughness: 0.95 },
-      { key: 'leather', label: 'עור קוניאק', tex: 'leather', color: '#8a5a36', roughness: 0.5 },
-      { key: 'navy', label: 'כחול לילה', tex: 'fabric', color: '#2f3b52', roughness: 0.95 },
+      { key: 'birch', src: 'board', label: { he: 'עץ בירץ', en: 'Birch' }, tex: 'birch', color: '#ffffff', roughness: 0.6, normal: 0.25 },
+      { key: 'oak', src: 'alt', label: { he: 'פורניר אלון', en: 'Oak veneer' }, tex: 'oak', color: '#ffffff', roughness: 0.55, normal: 0.3 },
+      { key: 'white', src: 'alt', label: { he: 'לבן מט', en: 'Matt white' }, tex: null, color: '#efede8', roughness: 0.5 },
+      { key: 'olive', src: 'alt', label: { he: 'זית', en: 'Olive' }, tex: null, color: '#7d7f62', roughness: 0.5 },
     ],
   },
   counter: {
-    label: 'משטח עבודה', mat: 'Steel', swap: true,
+    label: { he: 'משטח עבודה', en: 'Countertop' }, mat: 'Steel', swap: true,
     options: [
-      { key: 'steel', label: 'נירוסטה', tex: null, color: '#c8c8c4', metalness: 0.9, roughness: 0.28 },
-      { key: 'marble', label: 'שיש קררה', tex: 'marble', color: '#ffffff', metalness: 0, roughness: 0.25 },
-      { key: 'black', label: 'אבן שחורה', tex: null, color: '#222222', metalness: 0, roughness: 0.35 },
+      { key: 'steel', src: 'board', label: { he: 'נירוסטה', en: 'Stainless steel' }, tex: null, color: '#c4c4c0', metalness: 1, roughness: 0.34 },
+      { key: 'marble', src: 'alt', label: { he: 'שיש בהיר', en: 'Light marble' }, tex: 'marble', color: '#ffffff', metalness: 0, roughness: 0.25, normal: 0.2 },
+      { key: 'black', src: 'alt', label: { he: 'אבן כהה', en: 'Dark stone' }, tex: null, color: '#262626', metalness: 0, roughness: 0.35 },
+    ],
+  },
+  upholstery: {
+    label: { he: 'ריפוד ספה', en: 'Sofa upholstery' }, mat: 'Fabric', swap: true,
+    options: [
+      { key: 'earth', src: 'board', label: { he: 'טקסטיל אדום אדמה', en: 'Earth-red textile' }, tex: 'linen', diffuse: false, color: '#8e4632', roughness: 0.95, normal: 0.8 },
+      { key: 'stone', src: 'alt', label: { he: 'אריג אבן', en: 'Stone weave' }, tex: 'fabric', diffuse: false, color: '#8d8a82', roughness: 0.95, normal: 0.8 },
+      { key: 'linen', src: 'alt', label: { he: 'פשתן בהיר', en: 'Light linen' }, tex: 'linen', diffuse: false, color: '#e2dbcc', roughness: 0.95, normal: 0.6 },
+      { key: 'leather', src: 'alt', label: { he: 'עור קוניאק', en: 'Cognac leather' }, tex: 'leather', diffuse: false, color: '#8a5a36', roughness: 0.5, normal: 0.5 },
+    ],
+  },
+  wood: {
+    label: { he: 'עץ ריהוט', en: 'Furniture wood' }, mat: 'Oak',
+    options: [
+      { key: 'natural', src: 'alt', label: { he: 'אלון טבעי', en: 'Natural oak' }, color: '#ffffff' },
+      { key: 'smoked', src: 'alt', label: { he: 'אלון מעושן', en: 'Smoked oak' }, color: '#7b6551' },
+      { key: 'walnut', src: 'alt', label: { he: 'אגוז', en: 'Walnut' }, color: '#6e4b34' },
+    ],
+  },
+  bathTiles: {
+    label: { he: 'אריחי חדרי רחצה', en: 'Bathroom tiles' }, mat: 'Tile', swap: true,
+    options: [
+      { key: 'grey', src: 'plan', label: { he: 'אריח אפור בהיר', en: 'Light grey tile' }, tex: 'tile', color: '#e9e6df', roughness: 0.3, normal: 0.5 },
+      { key: 'terrazzo', src: 'alt', label: { he: 'טרצו (כמו הסלון)', en: 'Terrazzo (as living)' }, tex: 'terrazzo', color: '#ffffff', roughness: 0.45, normal: 0.4 },
+      { key: 'white', src: 'alt', label: { he: 'אריח לבן', en: 'White tile' }, tex: 'tile', color: '#f7f6f2', roughness: 0.2, normal: 0.5 },
+      { key: 'marble', src: 'alt', label: { he: 'שיש', en: 'Marble' }, tex: 'marble', color: '#ffffff', roughness: 0.25, normal: 0.2 },
+    ],
+  },
+  frames: {
+    label: { he: 'פרופיל חלונות', en: 'Window frames' }, mat: 'Bronze',
+    options: [
+      { key: 'bronze', src: 'board', label: { he: 'פרופיל בלגי ברונזה', en: 'Bronze steel profile' }, color: '#6a4d33', metalness: 0.85, roughness: 0.38 },
+      { key: 'black', src: 'alt', label: { he: 'שחור', en: 'Black' }, color: '#232323', metalness: 0.6, roughness: 0.45 },
     ],
   },
 };
+export const DEFAULT_FINISHES = Object.fromEntries(Object.entries(FINISHES).map(([k, f]) => [k, f.options[0].key]));
 
 export function applyFinish(slot, key) {
   const f = FINISHES[slot];
+  if (!f) return;
   const opt = f.options.find((o) => o.key === key) ?? f.options[0];
   const m = MATS[f.mat];
-  if (f.swap) texturize(m, opt.tex, { normal: 0.5, diffuse: !['linen', 'fabric'].includes(opt.tex) });
+  if (f.swap) texturize(m, opt.tex, { normal: opt.normal ?? 0.5, diffuse: opt.diffuse ?? true });
   m.color.set(opt.color);
   if (opt.roughness != null) m.roughness = opt.roughness;
   if (opt.metalness != null) m.metalness = opt.metalness;
   m.needsUpdate = true;
 }
+
+// Correlated colour temperature -> linear-ish RGB (Tanner Helland fit), for interior lamps.
+export function kelvinColor(K) {
+  const t = K / 100;
+  const r = t <= 66 ? 255 : 329.698727446 * Math.pow(t - 60, -0.1332047592);
+  const g = t <= 66 ? 99.4708025861 * Math.log(t) - 161.1195681661 : 288.1221695283 * Math.pow(t - 60, -0.0755148492);
+  const b = t >= 66 ? 255 : t <= 19 ? 0 : 138.5177312231 * Math.log(t - 10) - 305.0447927307;
+  const c = (v) => Math.max(0, Math.min(255, v)) / 255;
+  return new THREE.Color().setRGB(c(r), c(g), c(b), THREE.SRGBColorSpace);
+}
+// What a camera white-balanced for mixed daylight/tungsten (~4500 K) records: the raw blackbody colour divided by the
+// white point, so 2700 K reads warm but not orange, 4000 K reads near-neutral.
+export function lampColor(K) {
+  const c = kelvinColor(K), w = kelvinColor(4500);
+  c.r /= w.r; c.g /= w.g; c.b /= w.b;
+  const m = Math.max(c.r, c.g, c.b);
+  return c.multiplyScalar(1 / m);
+}
+export const LIGHT_TEMPS = [2700, 3000, 4000];

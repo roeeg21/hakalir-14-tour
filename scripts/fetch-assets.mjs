@@ -7,7 +7,7 @@ const OUT = path.resolve(process.argv[2] ?? 'public/assets');
 const TEX = {
   terrazzo_tiles: '2k', wood_floor: '2k', oak_veneer_01: '1k', painted_plaster_wall: '1k', rough_linen: '1k',
   fabric_pattern_07: '1k', marble_01: '1k', floor_tiles_02: '1k', asphalt_02: '1k', rectangular_paving: '1k',
-  grey_plaster: '1k', fabric_leather_02: '1k', dirty_carpet: '1k',
+  grey_plaster: '1k', fabric_leather_02: '1k', dirty_carpet: '1k', plywood: '1k',
 };
 const MAP = { Diffuse: 'diff', nor_gl: 'nor', Rough: 'rough' };
 const HDRI = ['kloofendal_43d_clear_puresky', 'qwantani_dusk_2_puresky', 'qwantani_night_puresky'];
