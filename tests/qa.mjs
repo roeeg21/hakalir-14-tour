@@ -283,6 +283,67 @@ await check('22 mini-map: live marker, destination highlighted in flight, room c
   await page.screenshot({ path: `shots/qa/${browserName}_minimap.png` });
   return { dest, at };
 });
+await check('23 fixtures: a tap on every basin and sink; details stay inside each object footprint from the plan', async () => {
+  const r = await page.evaluate(() => {
+    const { furn, S, Box3 } = window.__debug, CM = 0.01, items = furn.batch.items;
+    const taps = new Set(items.filter((i) => i.mat === 'Chrome').map((i) => i.tag));
+    const need = S.furn.map(([, n, parts]) => [n, parts]).filter(([n, parts]) => /Vanity|_Basin$/.test(n) || (/^Kitchen_/.test(n) && parts.some((p) => p[6] === "Black" && p[5] - p[4] >= 0.9 && p[5] < 95))).map(([n]) => n);
+    const missing = need.filter((n) => !taps.has(n));
+    const out = [];
+    for (const [, n, parts] of S.furn) {
+      if (/^(Curtain|Plant)/.test(n)) continue;
+      let a = 1e9, b = 1e9, c = -1e9, d = -1e9;
+      for (const p of parts) { const q = p[0] === 'c' ? [p[1] - p[3], p[2] - p[3], p[1] + p[3], p[2] + p[3]] : [Math.min(p[0], p[2]), Math.min(p[1], p[3]), Math.max(p[0], p[2]), Math.max(p[1], p[3])]; a = Math.min(a, q[0]); b = Math.min(b, q[1]); c = Math.max(c, q[2]); d = Math.max(d, q[3]); }
+      const box = furn.batch.bounds(n, new Box3());
+      if (!box || box.isEmpty()) continue;
+      const e = Math.max(a - box.min.x / CM, b - box.min.z / CM, box.max.x / CM - c, box.max.z / CM - d);
+      if (e > 3) out.push(`${n} +${e.toFixed(1)}cm`);
+    }
+    return { need: need.length, missing, outside: out, chrome: !!window.__debug.scene.getObjectByName('Furniture_Chrome') };
+  });
+  assert(r.need >= 4, `only ${r.need} basins/sinks found`);
+  assert(!r.missing.length, `no tap: ${r.missing.join(', ')}`);
+  assert(!r.outside.length, `outside footprint: ${r.outside.join(', ')}`);
+  assert(r.chrome, 'no chrome mesh');
+  return { basinsAndSinks: r.need };
+});
+await check('24 optional items: a stacked dryer and rugs switch on, are saved, and plan items can be hidden', async () => {
+  await openTab('Objects');
+  const v0 = await totalVerts();
+  const dryer = page.locator('.optional label').filter({ hasText: 'Tumble dryer' }).first();
+  await dryer.locator('input').check(); await page.waitForTimeout(600);
+  const v1 = await totalVerts();
+  assert(v1 > v0, `dryer added no geometry ${v0} -> ${v1}`);
+  const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('hk14:objects:v1') ?? '{}'));
+  assert(saved.A?.['opt:Dryer_Stacked']?._show === true, 'dryer not saved');
+  await page.getByRole('searchbox').fill('rug');
+  await page.locator('li[data-obj="Rug_Living"] > button').click(); await page.waitForTimeout(300);
+  await page.locator('li[data-obj="Rug_Living"] .obj-edit .switch input').uncheck(); await page.waitForTimeout(600);
+  const rug = await page.evaluate(() => { let n = 0; window.__debug.scene.traverse((o) => { if (o.isMesh && /Furniture_Rug$/.test(o.name)) n += o.geometry.attributes.position.count; }); return n; });
+  await page.getByRole('searchbox').fill('');
+  await page.getByRole('button', { name: 'Reset all items in this option' }).click(); await page.waitForTimeout(600);
+  const v2 = await totalVerts();
+  assert(v2 === v0, `reset did not restore the default model ${v0} -> ${v2}`);
+  await page.locator('.tabs .close').click();
+  assert(rug === 0, `hidden rug still drawn (${rug} vertices)`);
+  return { added: v1 - v0 };
+});
+await check('25 dimensions view: walls, rooms and furniture in plan; only the current room inside', async () => {
+  await page.locator('.dims-btn').click(); await page.waitForTimeout(400);
+  await page.getByRole('button', { name: 'Plan', exact: true }).click(); await page.waitForTimeout(2500);
+  const plan = await page.evaluate(() => { const g = window.__debug.scene.getObjectByName('Dimensions'); const sp = g.children.filter((o) => o.isSprite); return { all: sp.length, shown: sp.filter((o) => o.visible).length, kinds: [...new Set(sp.filter((o) => o.visible).map((o) => o.userData.prio))].length }; });
+  assert(plan.shown >= 20 && plan.kinds === 3, `plan labels ${JSON.stringify(plan)}`);
+  await page.screenshot({ path: `shots/qa/${browserName}_dims_plan.png` });
+  await page.getByRole('button', { name: 'Tour', exact: true }).click();
+  await page.waitForTimeout(400); await settled(); // leaving plan view flies back to the tour first
+  await page.evaluate(() => window.__tour.goTo(window.__tour.stops.indexOf('Kitchen'))); await page.waitForTimeout(300); await settled(); await page.waitForTimeout(300);
+  const inRoom = await page.evaluate(() => { const g = window.__debug.scene.getObjectByName('Dimensions'); return [...new Set(g.children.filter((o) => o.isSprite && o.visible).map((o) => o.userData.room))]; });
+  const dbg = await page.evaluate(() => ({ cam: window.__cam.position.toArray().map((v) => +v.toFixed(2)), cap: document.querySelector('.caption h2, .card h2')?.textContent, mode: document.querySelector('.modes .on')?.textContent }));
+  assert(inRoom.length >= 1 && inRoom.every((r) => r === 'Kitchen'), `labels inside the kitchen from ${inRoom} ${JSON.stringify(dbg)}`);
+  await page.locator('.dims-btn').click(); await page.waitForTimeout(300);
+  assert(!(await page.evaluate(() => !!window.__debug.scene.getObjectByName('Dimensions'))), 'dimensions still shown after switching off');
+  return { plan, inRoom };
+});
 await check('16 no page/console errors during the run', async () => {
   const real = errors.filter((e) => !/favicon|ERR_BLOCKED|DevTools/.test(e));
   assert(!real.length, real.slice(0, 3).join(' | ')); return { errors: 0 };
