@@ -1,5 +1,6 @@
 import { Batch, worldBox, worldCylinder, roundedWorldBox } from './geometry.js';
 import { norm } from './plan.js';
+import { addVanity, addToilet, addShowerScreen, addAppliance, addDryingRack, addKitchenRun, fronts, backSide } from './fixtures.js';
 
 // Furniture exactly as listed in the option spec: every footprint, height and position is kept.
 // Only surface detail is added inside those envelopes (rounded edges, cushion seams, pillows on beds).
@@ -73,8 +74,59 @@ function addBed(b, name, parts, walls) {
   b.add('Linen', roundedWorldBox(...dv, top - 4, top + 4, 3.5, undefined, 3), name);
 }
 
+// Optional items (not in the plans; hidden until switched on in the Objects tab). Ids start with 'opt:'.
+// Sizes are common retail sizes; positions follow the furniture they belong to, clipped to the room.
+function roomRectAt(S, x, y) {
+  for (const [, , , , rects] of S.rooms) for (const r of rects) { const [a, b, c, d] = norm(r); if (x >= a && x <= c && y >= b && y <= d) return [a, b, c, d]; }
+  return null;
+}
+const clip = (R, Q, m = 6) => [Math.max(R[0], Q[0] + m), Math.max(R[1], Q[1] + m), Math.min(R[2], Q[2] - m), Math.min(R[3], Q[3] - m)];
+function addOptionalItems(b, S, solids) {
+  const find = (re) => S.furn.filter(([, n]) => re.test(n));
+  // rug by each bed: the mattress footprint plus 45 cm each side, within the room
+  for (const [, name, parts] of find(/_Bed_|Bed$/)) {
+    const m = parts.find((p) => p[4] > 0) ?? parts[0], M = norm(m.slice(0, 4));
+    const room = roomRectAt(S, (M[0] + M[2]) / 2, (M[1] + M[3]) / 2); if (!room) continue;
+    const R = clip([M[0] - 45, M[1] - 45, M[2] + 45, M[3] + 45], room);
+    b.add('Rug', worldBox(...R, 0, 1.2), `opt:Rug_Bed_${name.split('_')[0]}`);
+  }
+  // rug under the dining table: table plus 65 cm for the chairs
+  for (const [, , parts] of find(/^Dining_Table$/)) {
+    const T = norm(parts[0].slice(0, 4)), room = roomRectAt(S, (T[0] + T[2]) / 2, (T[1] + T[3]) / 2); if (!room) continue;
+    b.add('Rug', worldBox(...clip([T[0] - 65, T[1] - 65, T[2] + 65, T[3] + 65], room), 0, 1.2), 'opt:Rug_Dining');
+  }
+  // bath mat in front of each vanity (50 × 80 cm)
+  for (const [, name, parts] of find(/Vanity/)) {
+    const C = norm(parts[0].slice(0, 4)), back = backSide(C, solids);
+    const cx = (C[0] + C[2]) / 2, cy = (C[1] + C[3]) / 2;
+    const R = { x1: [C[2] + 3, cy - 40, C[2] + 53, cy + 40], x2: [C[0] - 53, cy - 40, C[0] - 3, cy + 40], y1: [cx - 40, C[3] + 3, cx + 40, C[3] + 53], y2: [cx - 40, C[1] - 53, cx + 40, C[1] - 3] }[back];
+    const room = roomRectAt(S, (R[0] + R[2]) / 2, (R[1] + R[3]) / 2); if (!room) continue;
+    b.add('Linen', roundedWorldBox(...clip(R, room, 3), 0, 1.5, 0.7), `opt:Bath_Mat_${name.replace(/_(Double_)?Vanity$/, '')}`);
+  }
+  // tumble dryer stacked on a washing machine that stands alone (same footprint, 85 cm high, on a 2 cm stacking kit)
+  for (const [, , parts] of find(/^Laundry_Washer$/)) {
+    const p = parts[0];
+    addAppliance(b, 'opt:Dryer_Stacked', [p[0], p[1], p[2], p[3], p[5] + 2, p[5] + 87, 'White'], solids, 'dryer');
+    const R = norm(p.slice(0, 4));
+    b.add('Steel', worldBox(...R, p[5], p[5] + 2), 'opt:Dryer_Stacked');
+  }
+}
+
+// Front treatment per cabinet type.
+const CABINETS = [
+  [/Upper_Cabinets/, { doorW: 50, handle: 'bar-bottom' }],
+  [/Tall_Units/, { doorW: 60, handle: 'vertical' }],
+  [/Wardrobe/, { doorW: 55, handle: 'vertical' }],
+  [/Nightstand/, { doorW: 60, handle: 'knob' }],
+  [/Entry_Cabinet|Storage_Cabinets/, { doorW: 50, handle: 'vertical' }],
+  [/TV_Console/, { doorW: 60, handle: 'knob' }],
+];
+
 export function buildFurniture(S) {
   const b = new Batch(), glass = new Batch();
+  const solids = [...S.walls, ...S.cols, ...S.windows].map(([, x1, y1, x2, y2]) => norm([x1, y1, x2, y2]));
+  solids.rooms = S.rooms.flatMap(([, , , , rects]) => rects.map(norm)); // lets backSide() find the open side
+  solids.furn = S.furn.filter(([, n]) => !/^(Rug|Curtain|Plant)/.test(n)).map(([, , parts]) => parts[0]).filter((p) => p[0] !== 'c' && p[5] > 60).map((p) => norm(p.slice(0, 4)));
   const plants = [];
   for (const [, name, parts] of S.furn) {
     if (/^Plant_/.test(name)) {
@@ -84,6 +136,15 @@ export function buildFurniture(S) {
     }
     if (/^(Sofa|Armchair)/.test(name)) { addSofaLike(b, name, parts); continue; }
     if (/_Bed_|Bed$/.test(name)) { addBed(b, name, parts, S.walls); continue; }
+    // Detailed fixtures (same envelopes as the spec, see fixtures.js)
+    if (/Vanity|_Basin$/.test(name)) { addVanity(b, name, parts, solids); continue; }
+    if (/Toilet/.test(name)) { addToilet(b, name, parts); continue; }
+    if (/Shower_Glass/.test(name)) { for (const p of parts) addShowerScreen(b, glass, name, p); continue; }
+    if (name === 'Washer_Dryer') { parts.forEach((p, i) => addAppliance(b, name, p, solids, i ? 'dryer' : 'washer')); continue; }
+    if (/Washer|Dryer/.test(name)) { for (const p of parts) addAppliance(b, name, p, solids, /Dryer/.test(name) ? 'dryer' : 'washer'); continue; }
+    if (/Drying_Rack/.test(name)) { addDryingRack(b, name, parts[0]); continue; }
+    if (/^Kitchen_(Base_Run|Run_|Return_Counter)/.test(name)) { addKitchenRun(b, name, parts, solids); continue; }
+    const cab = CABINETS.find(([re]) => re.test(name));
     for (const p of parts) {
       if (p[0] === 'c') {
         const [, cx, cy, r, z1, z2, mat] = p;
@@ -103,6 +164,11 @@ export function buildFurniture(S) {
       const thin = Math.min(Math.abs(x2 - x1), Math.abs(y2 - y1), z2 - z1);
       if (thin < 2 || mat === 'Rug') { b.add(mat, worldBox(x1, y1, x2, y2, z1, z2), name); continue; }
       b.add(mat, roundedWorldBox(x1, y1, x2, y2, z1, z2, SOFT.has(mat) ? 4 : mat === 'White' ? 3 : 0.8), name);
+      // cabinets: door seams + handles on the front (the side facing away from the nearest wall)
+      if (cab && z2 - z1 > 30 && (mat === 'Birch' || mat === 'Oak' || mat === 'White')) {
+        const R = norm([x1, y1, x2, y2]), back = backSide(R, solids), front = { x1: 'x2', x2: 'x1', y1: 'y2', y2: 'y1' }[back];
+        fronts(b, name, R, z1 + (z1 === 0 ? 8 : 0), z2, front, cab[1]);
+      }
     }
   }
   // Chairs: 44 x 44 cm, seat 45 cm, back 85 cm, facing the given direction.
@@ -114,6 +180,7 @@ export function buildFurniture(S) {
     b.add('Oak', roundedWorldBox(back[0], back[1], back[2], back[3], 46, 85, 1), tag);
     b.add('Linen', roundedWorldBox(x - s + 2, y - s + 2, x + s - 2, y + s - 2, 46, 50, 2), tag);
   }
+  addOptionalItems(b, S, solids);
   // Light fittings (positions from the spec; fittings themselves are generic).
   const lights = [];
   for (const [name, x, y, kind, h] of S.lights) {

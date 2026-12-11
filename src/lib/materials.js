@@ -82,14 +82,18 @@ const glassy = (m, transmission, ior) => {
 // Roughness values are typical measured ranges for the finish (matte paint ~0.9, honed terrazzo ~0.4–0.5,
 // oiled oak ~0.5–0.6, brushed stainless ~0.3–0.4, glazed ceramic ~0.1–0.2).
 export const MATS = {
-  Plaster: texturize(std({ color: '#ebe2d4', roughness: 0.92 }), 'plaster', { normal: 0.25, diffuse: false }),
+  Plaster: texturize(std({ color: '#ebe2d4', roughness: 0.92 }), 'plaster', { normal: 0.5, diffuse: false }),
   Concrete: texturize(std({ color: '#c9c5bc', roughness: 0.95 }), 'facade', { normal: 0.6, diffuse: false }),
   Terrazzo: texturize(std({ color: '#ffffff', roughness: 0.45 }), 'terrazzo', { normal: 0.4 }),
   OakFloor: texturize(std({ color: '#ffffff', roughness: 0.55 }), 'oakFloor', { normal: 0.6 }),
   Tile: texturize(std({ color: '#e9e6df', roughness: 0.3 }), 'tile', { normal: 0.5 }),
-  Oak: texturize(std({ color: '#ffffff', roughness: 0.55 }), 'oak', { normal: 0.3 }),
-  Birch: texturize(std({ color: '#ffffff', roughness: 0.6 }), 'birch', { normal: 0.25 }),
+  Oak: texturize(std({ color: '#ffffff', roughness: 0.55 }), 'oak', { normal: 0.5 }),
+  Birch: texturize(std({ color: '#ffffff', roughness: 0.6 }), 'birch', { normal: 0.4 }),
   Steel: std({ color: '#c4c4c0', metalness: 1, roughness: 0.34 }),
+  Chrome: std({ color: '#e6e6e3', metalness: 1, roughness: 0.1 }),
+  DarkGlass: std({ color: '#15191c', metalness: 0.2, roughness: 0.06 }),
+  Panel: std({ color: '#d6d6d2', roughness: 0.35 }),
+  HobMark: std({ color: '#5a5a5a', roughness: 0.4 }),
   Fabric: texturize(std({ color: '#8e4632', roughness: 0.95 }), 'linen', { normal: 0.8, diffuse: false }),
   Linen: texturize(std({ color: '#e7e1d5', roughness: 0.95 }), 'linen', { normal: 0.6, diffuse: false }),
   Sheer: glassy(std({ color: '#f6f3ec', roughness: 0.95, transparent: true, opacity: 0.55, side: 2, depthWrite: false }), 0.6, 1.0),
@@ -202,6 +206,30 @@ export const FINISHES = {
 };
 export const DEFAULT_FINISHES = Object.fromEntries(Object.entries(FINISHES).map(([k, f]) => [k, f.options[0].key]));
 
+// Brushed-metal grain, drawn procedurally (no asset): fine streaks along U in a roughness map. Tiles every 0.5 m.
+let brushedSrc = null;
+export function brushed(mat, base = 0.42) {
+  if (typeof document === 'undefined' || !document.createElement) return mat;
+  if (!brushedSrc) {
+    const c = document.createElement('canvas'); c.width = 512; c.height = 512;
+    const g = c.getContext?.('2d'); if (!g) return mat;
+    g.fillStyle = '#c8c8c8'; g.fillRect(0, 0, 512, 512);
+    let seed = 7; const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+    for (let i = 0; i < 2600; i++) {
+      const y = rnd() * 512, v = 150 + rnd() * 105, len = 80 + rnd() * 400, x = rnd() * 512;
+      g.strokeStyle = `rgba(${v | 0},${v | 0},${v | 0},${0.25 + rnd() * 0.35})`; g.lineWidth = 0.6 + rnd() * 1.1;
+      g.beginPath(); g.moveTo(x, y); g.lineTo(x + len, y + (rnd() - 0.5) * 1.5); g.stroke();
+      if (x + len > 512) { g.beginPath(); g.moveTo(x - 512, y); g.lineTo(x + len - 512, y); g.stroke(); }
+    }
+    brushedSrc = new THREE.CanvasTexture(c);
+    brushedSrc.wrapS = brushedSrc.wrapT = THREE.RepeatWrapping;
+  }
+  mat.roughnessMap?.dispose();
+  const t = brushedSrc.clone(); t.repeat.set(2, 2); t.anisotropy = TEX_OPTS.anisotropy; t.needsUpdate = true;
+  mat.roughnessMap = t; mat.roughness = base; mat.needsUpdate = true;
+  return mat;
+}
+
 export function applyFinish(slot, key) {
   const f = FINISHES[slot];
   if (!f) return;
@@ -211,6 +239,7 @@ export function applyFinish(slot, key) {
   m.color.set(opt.color);
   if (opt.roughness != null) m.roughness = opt.roughness;
   if (opt.metalness != null) m.metalness = opt.metalness;
+  if (f.mat === 'Steel' && !opt.tex && opt.metalness === 1) brushed(m, opt.roughness + 0.08);
   m.needsUpdate = true;
 }
 
@@ -244,9 +273,9 @@ export const LOOKS = {
   smokedOak: { label: { he: 'אלון מעושן', en: 'Smoked oak' }, tex: 'oak', color: '#7b6551', roughness: 0.55, normal: 0.3 },
   walnut: { label: { he: 'אגוז', en: 'Walnut' }, tex: 'oak', color: '#6e4b34', roughness: 0.5, normal: 0.3 },
   birch: { label: { he: 'בירץ', en: 'Birch' }, tex: 'birch', color: '#ffffff', roughness: 0.6, normal: 0.25 },
-  steel: { label: { he: 'נירוסטה', en: 'Stainless steel' }, color: '#c4c4c0', metalness: 1, roughness: 0.34 },
+  steel: { label: { he: 'נירוסטה', en: 'Stainless steel' }, color: '#c4c4c0', metalness: 1, roughness: 0.42, brushed: true },
   chrome: { label: { he: 'כרום', en: 'Chrome' }, color: '#e4e4e2', metalness: 1, roughness: 0.08 },
-  brass: { label: { he: 'פליז מוברש', en: 'Brushed brass' }, color: '#b8955c', metalness: 1, roughness: 0.32 },
+  brass: { label: { he: 'פליז מוברש', en: 'Brushed brass' }, color: '#b8955c', metalness: 1, roughness: 0.4, brushed: true },
   blackMetal: { label: { he: 'מתכת שחורה', en: 'Black metal' }, color: '#232323', metalness: 0.6, roughness: 0.45 },
   marble: { label: { he: 'שיש', en: 'Marble' }, tex: 'marble', color: '#ffffff', roughness: 0.25, normal: 0.2 },
   darkStone: { label: { he: 'אבן כהה', en: 'Dark stone' }, color: '#262626', roughness: 0.35 },
@@ -255,6 +284,9 @@ export const LOOKS = {
   tile: { label: { he: 'אריח', en: 'Tile' }, tex: 'tile', color: '#e9e6df', roughness: 0.3, normal: 0.5 },
   parquet: { label: { he: 'פרקט אלון', en: 'Oak parquet' }, tex: 'oakFloor', color: '#ffffff', roughness: 0.55, normal: 0.6 },
   carpet: { label: { he: 'שטיח', en: 'Carpet' }, tex: 'carpet', color: '#cfc6b4', roughness: 1, normal: 0.4 },
+  wool: { label: { he: 'שטיח צמר', en: 'Wool rug' }, tex: 'carpet', color: '#e2dacb', roughness: 1, normal: 0.7 },
+  jute: { label: { he: 'שטיח יוטה', en: 'Jute rug' }, tex: 'fabric', diffuse: false, color: '#b59a6d', roughness: 1, normal: 1 },
+  flatweave: { label: { he: 'שטיח קילים', en: 'Flatweave rug' }, tex: 'linen', diffuse: false, color: '#8c6f5c', roughness: 1, normal: 0.9 },
   linen: { label: { he: 'פשתן', en: 'Linen' }, tex: 'linen', diffuse: false, color: '#e7e1d5', roughness: 0.95, normal: 0.6 },
   weave: { label: { he: 'אריג', en: 'Woven fabric' }, tex: 'fabric', diffuse: false, color: '#8d8a82', roughness: 0.95, normal: 0.8 },
   leather: { label: { he: 'עור', en: 'Leather' }, tex: 'leather', diffuse: false, color: '#8a5a36', roughness: 0.5, normal: 0.5 },
@@ -264,6 +296,7 @@ export const SLOT_LABEL = {
   Birch: { he: 'גוף (עץ)', en: 'Body (wood)' }, Oak: { he: 'עץ', en: 'Wood' }, Steel: { he: 'מתכת', en: 'Metal' },
   Black: { he: 'חלקים כהים', en: 'Dark parts' }, White: { he: 'לבן / קרמיקה', en: 'White / ceramic' }, Stone: { he: 'משטח אבן', en: 'Stone top' },
   Fabric: { he: 'ריפוד', en: 'Upholstery' }, Linen: { he: 'טקסטיל', en: 'Textile' }, Rug: { he: 'שטיח', en: 'Rug' },
+  Chrome: { he: 'ברזים ופרזול', en: 'Taps & fittings' }, DarkGlass: { he: 'זכוכית כהה', en: 'Dark glass' },
   Terrazzo: { he: 'ריצוף', en: 'Floor' }, OakFloor: { he: 'ריצוף', en: 'Floor' }, Tile: { he: 'ריצוף', en: 'Floor' },
 };
 export const EDITABLE_SLOTS = new Set(Object.keys(SLOT_LABEL));
@@ -278,6 +311,7 @@ export function makeObjectMaterial(baseName, ov) {
     const L = LOOKS[ov.look];
     m = std({ color: L.color, roughness: L.roughness ?? 0.6, metalness: L.metalness ?? 0 });
     if (L.tex) texturize(m, L.tex, { normal: L.normal ?? 0.5, diffuse: L.diffuse ?? true });
+    if (L.brushed) brushed(m, L.roughness);
   } else {
     m = base.clone();
     for (const k of ['map', 'normalMap', 'roughnessMap']) if (m[k]) { const t = m[k].clone(); t.needsUpdate = true; m[k] = t; }

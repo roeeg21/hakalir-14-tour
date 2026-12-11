@@ -63,6 +63,7 @@ export class Batch {
     const buckets = new Map();
     for (const it of this.items) {
       const key = keyOf(it.mat, it.tag);
+      if (key === null) continue; // left out (hidden object)
       if (!buckets.has(key)) buckets.set(key, { mat: it.mat, key, list: [] });
       buckets.get(key).list.push(it.geom);
     }

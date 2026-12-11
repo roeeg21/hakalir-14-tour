@@ -5,6 +5,10 @@ import { EDITABLE_SLOTS } from './materials.js';
 
 // First matching pattern names the object type.
 const TYPES = [
+  [/Rug_Bed/, { he: 'שטיח ליד המיטה', en: 'Rug by the bed' }],
+  [/Rug_Dining/, { he: 'שטיח מתחת לשולחן', en: 'Rug under the table' }],
+  [/Bath_Mat/, { he: 'שטיחון אמבטיה', en: 'Bath mat' }],
+  [/Dryer_Stacked/, { he: 'מייבש כביסה (מעל המכונה)', en: 'Tumble dryer (stacked)' }],
   [/Shower_Glass/, { he: 'מקלחון', en: 'Shower screen' }],
   [/Toilet/, { he: 'אסלה', en: 'Toilet' }],
   [/Double_Vanity/, { he: 'ארון כיור כפול', en: 'Double vanity' }],
@@ -36,8 +40,15 @@ const TYPES = [
 ];
 const DIRS = { N: { he: 'צפון', en: 'north' }, S: { he: 'דרום', en: 'south' }, E: { he: 'מזרח', en: 'east' }, W: { he: 'מערב', en: 'west' } };
 
+export const isOptional = (id) => id.startsWith('opt:');
+// Shown by default, except optional items (shown only when switched on).
+export const isShown = (id, ov) => (isOptional(id) ? ov?._show === true : ov?._show !== false);
 export function objectName(id, lang) {
   if (id.startsWith('floor:')) return lang === 'en' ? 'Floor' : 'ריצוף';
+  if (isOptional(id)) {
+    const type = TYPES.find(([re]) => re.test(id));
+    return type ? type[1][lang] : id.slice(4).replace(/_/g, ' ');
+  }
   const type = TYPES.find(([re]) => re.test(id));
   const base = type ? type[1][lang] : id.replace(/_/g, ' ');
   const size = id.match(/(\d{2,3}x\d{2,3})/);
