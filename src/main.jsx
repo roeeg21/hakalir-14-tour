@@ -5,6 +5,7 @@ import '@fontsource/frank-ruhl-libre/latin-500.css';
 import '@fontsource/assistant/hebrew-400.css';
 import '@fontsource/assistant/hebrew-600.css';
 import '@fontsource/assistant/latin-400.css';
+import '@fontsource/assistant/latin-600.css';
 import './styles.css';
 import App from './App.jsx';
 

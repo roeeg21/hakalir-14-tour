@@ -30,22 +30,54 @@ export function worldCylinder(cx, cy, r, z1, z2, base = FLOOR_Y, seg = 32) {
 }
 
 // Bucket of geometries per material name -> merged meshes (one draw call per material).
+// Each piece can carry a tag (the object it belongs to, e.g. 'EnSuite_Toilet' or 'floor:Living'). The tag index is
+// stored per vertex ('oid'), so a click on a merged mesh can be traced back to its object, and merged(keyOf) can give
+// one object its own material by putting its pieces in their own bucket.
 export class Batch {
-  constructor() { this.buckets = new Map(); }
-  add(mat, geom) {
-    if (!this.buckets.has(mat)) this.buckets.set(mat, []);
-    this.buckets.get(mat).push(geom.index ? geom.toNonIndexed() : geom);
+  constructor() { this.items = []; this.tags = []; this.tagIdx = new Map(); }
+  tagId(tag) {
+    if (tag == null) return -1;
+    if (!this.tagIdx.has(tag)) { this.tagIdx.set(tag, this.tags.length); this.tags.push(tag); }
+    return this.tagIdx.get(tag);
   }
-  merged() {
-    const out = [];
-    for (const [mat, list] of this.buckets) {
-      const g = mergeGeometries(list, false);
-      list.forEach((x) => x.dispose());
-      g.computeBoundingSphere();
-      out.push({ mat, geometry: g });
-    }
+  add(mat, geom, tag) {
+    const g = geom.index ? geom.toNonIndexed() : geom;
+    if (g !== geom) geom.dispose();
+    g.setAttribute('oid', new THREE.Float32BufferAttribute(new Float32Array(g.attributes.position.count).fill(this.tagId(tag)), 1));
+    this.items.push({ mat, tag, geom: g });
+  }
+  // Materials used by each tag: { tag: [mat, ...] }
+  slots() {
+    const out = {};
+    for (const { mat, tag } of this.items) if (tag != null) { (out[tag] ??= []); if (!out[tag].includes(mat)) out[tag].push(mat); }
     return out;
   }
+  // World-space bounds of one tag.
+  bounds(tag, box = new THREE.Box3()) {
+    box.makeEmpty();
+    for (const it of this.items) if (it.tag === tag) { it.geom.computeBoundingBox(); box.union(it.geom.boundingBox); }
+    return box;
+  }
+  // keyOf(mat, tag) -> bucket key (default: one bucket per material). keep: keep the pieces for later re-merging.
+  merged(keyOf = (mat) => mat, keep = false) {
+    const buckets = new Map();
+    for (const it of this.items) {
+      const key = keyOf(it.mat, it.tag);
+      if (key === null) continue; // left out (hidden object)
+      if (!buckets.has(key)) buckets.set(key, { mat: it.mat, key, list: [] });
+      buckets.get(key).list.push(it.geom);
+    }
+    const out = [];
+    for (const { mat, key, list } of buckets.values()) {
+      const g = mergeGeometries(list, false);
+      if (!keep) list.forEach((x) => x.dispose());
+      g.computeBoundingSphere();
+      out.push({ mat, key, geometry: g });
+    }
+    if (!keep) this.items = [];
+    return out;
+  }
+  dispose() { this.items.forEach((it) => it.geom.dispose()); this.items = []; }
 }
 
 // Extruded footprint (plan cm polygon) from y0 to y1 (metres).
