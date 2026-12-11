@@ -1,9 +1,9 @@
 import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Canvas } from '@react-three/fiber';
 import OPTIONS from './data/options.json';
-import { Scene, PRESETS, QUALITY } from './scene/Scene.jsx';
+import { Scene, PRESETS, QUALITY, PT_MIN } from './scene/Scene.jsx';
 import { buildShell } from './lib/shell.js';
-import { buildStops } from './lib/tour.js';
+import { buildStops, HOLD } from './lib/tour.js';
 import { PLAN_UP_BEARING } from './lib/plan.js';
 import { FINISHES, DEFAULT_FINISHES, LIGHT_TEMPS, lampColor } from './lib/materials.js';
 import { LANGS, t as tr } from './lib/i18n.js';
@@ -21,6 +21,7 @@ const ASPECTS = [['16:9', 16 / 9], ['3:2', 3 / 2], ['4:3', 4 / 3], ['1:1', 1], [
 
 // Persisted preferences (per browser). URL parameters win over stored values.
 const STORE = 'hk14:v2';
+const PT_LIVE = new URLSearchParams(location.search).get('pt') === '1';
 const stored = (() => { try { return JSON.parse(localStorage.getItem(STORE)) ?? {}; } catch { return {}; } })();
 const pick = (key, valid, fallback) => (valid(params.get(key)) ? params.get(key) : valid(stored[key]) ? stored[key] : fallback);
 
@@ -29,7 +30,11 @@ export default function App() {
   const [preset, setPreset] = useState(() => pick('time', (v) => !!PRESETS[v], 'morning'));
   const [lang, setLang] = useState(() => pick('lang', (v) => !!LANGS[v], 'he'));
   const [quality, setQuality] = useState(() => pick('q', (v) => !!QUALITY[v], 'high'));
-  const [realism, setRealism] = useState(() => (params.has('pt') ? params.get('pt') !== '0' : stored.realism ?? true));
+  // Live path tracing is opt-in and not remembered: on this kind of GPU it needs ~30 s+ of standing still before a
+  // clean image exists, so it must never be the default view. (?pt=1 turns it on for a visit.)
+  // Live path tracing is too slow and grainy on current hardware (README, "למה אין path tracing חי"); it stays
+  // reachable for testing with ?pt=1 only. Path-traced still export remains in the export panel.
+  const [realism, setRealism] = useState(PT_LIVE);
   const [finishes, setFinishes] = useState(() => ({ ...DEFAULT_FINISHES, ...(stored.finishes ?? {}) }));
   const [lightTemp, setLightTemp] = useState(() => (LIGHT_TEMPS.includes(stored.lightTemp) ? stored.lightTemp : 3000));
   const [mode, setModeRaw] = useState(() => pick('mode', (v) => MODES.includes(v), 'tour'));
@@ -50,7 +55,7 @@ export default function App() {
   const stop = stops[Math.min(active, stops.length - 1)];
 
   useEffect(() => {
-    try { localStorage.setItem(STORE, JSON.stringify({ option: opt, time: preset, lang, q: quality, realism, finishes, lightTemp, mode })); } catch { /* private mode */ }
+    try { localStorage.setItem(STORE, JSON.stringify({ option: opt, time: preset, lang, q: quality, finishes, lightTemp, mode })); } catch { /* private mode */ }
   }, [opt, preset, lang, quality, realism, finishes, lightTemp, mode]);
   useLayoutEffect(() => { document.documentElement.lang = lang; document.documentElement.dir = LANGS[lang].dir; document.title = lang === 'en' ? 'HaKalir 14 – apartment tour' : 'הקליר 14 – סיור בדירה'; }, [lang]);
 
@@ -64,13 +69,32 @@ export default function App() {
   }, [stops.length, pageH, mode]);
   useEffect(() => {
     window.addEventListener('scroll', onScroll, { passive: true });
-    let lastT = tRef.current;
-    const keep = () => { lastT = tRef.current; };
+    let lastT = tRef.current, dir = 1, timer = 0;
+    // Settle: when scrolling (including trackpad momentum) has ended between two stops, glide on to the nearer stop,
+    // favouring the direction of travel, so the camera never stays parked mid-air between rooms. The scroll offset is
+    // moved instantly (it is invisible); the camera's own spring makes the motion smooth.
+    const settle = () => {
+      clearTimeout(timer);
+      if (mode !== 'tour') return;
+      const H = pageH(), t = window.scrollY / H, i = Math.floor(t), f = t - i;
+      if (f <= HOLD + 1e-3 || i >= stops.length - 1) return;
+      const u = (f - HOLD) / (1 - HOLD);
+      const target = u > (dir > 0 ? 0.3 : 0.7) ? i + 1 : i;
+      window.scrollTo({ top: target * H, behavior: 'instant' });
+    };
+    const keep = () => {
+      const t = tRef.current;
+      if (t !== lastT) dir = t > lastT ? 1 : -1;
+      lastT = t;
+      clearTimeout(timer); timer = setTimeout(settle, 220);
+    };
+    const onEnd = () => { clearTimeout(timer); timer = setTimeout(settle, 60); };
+    window.addEventListener('scrollend', onEnd);
     const onResize = () => { if (mode === 'tour') window.scrollTo({ top: lastT * pageH(), behavior: 'instant' }); };
     window.addEventListener('scroll', keep, { passive: true });
     window.addEventListener('resize', onResize);
-    return () => { window.removeEventListener('scroll', onScroll); window.removeEventListener('scroll', keep); window.removeEventListener('resize', onResize); };
-  }, [onScroll, pageH, mode]);
+    return () => { clearTimeout(timer); window.removeEventListener('scroll', onScroll); window.removeEventListener('scroll', keep); window.removeEventListener('scrollend', onEnd); window.removeEventListener('resize', onResize); };
+  }, [onScroll, pageH, mode, stops.length]);
   // Restore the tour position after a refresh (deterministic, independent of the browser's own restoration).
   useLayoutEffect(() => {
     if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
@@ -81,10 +105,11 @@ export default function App() {
     requestAnimationFrame(() => window.scrollTo({ top: t0 * pageH(), behavior: 'instant' }));
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const goTo = useCallback((i, instant) => {
+  const goTo = useCallback((i) => {
     if (mode !== 'tour') { setActive(i); setJump((j) => ({ nonce: j.nonce + 1 })); return; }
-    window.scrollTo({ top: i * pageH(), behavior: instant || reduced ? 'instant' : 'smooth' });
-  }, [mode, pageH, reduced]);
+    // Instant offset change: the camera spring does the easing (a native smooth scroll on top of it eased twice).
+    window.scrollTo({ top: i * pageH(), behavior: 'instant' });
+  }, [mode, pageH]);
 
   const setMode = useCallback((m) => {
     setModeRaw((prev) => {
@@ -147,7 +172,7 @@ export default function App() {
   const doExport = async () => {
     if (!apiRef.current || exp.busy) return;
     const [width, height] = exportSize;
-    setExp((e) => ({ ...e, busy: true, progress: 0 }));
+    setExp((e) => ({ ...e, busy: true, progress: 0, error: false }));
     try {
       const blob = await apiRef.current.exportImage({ width, height, pathTraced: exp.pt, samples: exp.samples, onProgress: (p) => setExp((e) => ({ ...e, progress: p })) });
       if (!blob) throw new Error('empty image');
@@ -157,6 +182,10 @@ export default function App() {
       document.body.appendChild(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(a.href), 5000);
       window.__lastExport = { width, height, bytes: blob.size, type: blob.type };
+    } catch (err) {
+      console.warn('export failed', err);
+      window.__lastExport = { error: String(err?.message ?? err) };
+      setExp((e) => ({ ...e, error: true }));
     } finally {
       setExp((e) => ({ ...e, busy: false }));
     }
@@ -245,10 +274,11 @@ export default function App() {
                 <button key={k} className={k === quality ? 'on' : ''} aria-pressed={k === quality} onClick={() => setQuality(k)}>{k === 'high' ? L.qHigh : L.qPerf}</button>
               ))}
             </div>
-            <label className="switch">
+            {PT_LIVE && <label className="switch">
               <input type="checkbox" checked={realism} disabled={quality !== 'high'} onChange={(e) => setRealism(e.target.checked)} />
               <span>{L.realism}</span>
-            </label>
+            </label>}
+            {PT_LIVE && realism && <p className="note">{L.realismNote}</p>}
             <p className="hint-line">{L[`mode${mode[0].toUpperCase()}${mode.slice(1)}Hint`]}</p>
             <details className="assume">
               <summary>{L.assumptions}</summary>
@@ -326,6 +356,7 @@ export default function App() {
               </label>
             )}
             <button className="primary" onClick={doExport} disabled={exp.busy}>{exp.busy ? `${L.exporting} ${Math.round(exp.progress * 100)}%` : L.exportBtn}</button>
+            {exp.error && <p className="note" role="alert">{L.exportFailed}</p>}
             <p className="note">{L.exportNote}</p>
           </section>
         )}
@@ -362,8 +393,9 @@ export default function App() {
           <text y="-21" textAnchor="middle">N</text>
         </svg>
         <div>
-          <span>{mode !== 'tour' ? L[`mode${mode[0].toUpperCase()}${mode.slice(1)}Hint`] : realism && quality === 'high' ? (samples > 0 ? L.tracing(samples) : L.stopToTrace) : L.fast}</span>
-          {realism && quality === 'high' && <i style={{ width: `${Math.min(100, samples / 3)}%` }} />}
+          <span>{mode !== 'tour' ? L[`mode${mode[0].toUpperCase()}${mode.slice(1)}Hint`] : realism && quality === 'high'
+            ? (samples >= PT_MIN ? L.tracing(samples) : samples > 0 ? L.ptPreparing(Math.round((100 * samples) / PT_MIN)) : L.stopToTrace) : L.fast}</span>
+          {realism && quality === 'high' && samples > 0 && <i style={{ width: `${Math.min(100, (100 * samples) / PT_MIN)}%` }} />}
         </div>
       </footer>
 

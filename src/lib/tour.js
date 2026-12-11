@@ -93,14 +93,14 @@ export function buildStops(S, labels, lang = 'he') {
 
 // ---------------------------------------------------------------------------------------------------------
 // Camera path. t in [0, stops.length-1]: the camera holds at each stop for HOLD of the interval, then flies.
-// Between rooms it rises vertically out through the cut-away ceiling, travels above the roofline, and descends
-// vertically into the next room. Horizontal travel only happens above the wall tops, so the camera never passes
-// through a wall (the previous Bézier path drifted sideways while still inside small rooms).
+// A flight is one continuous arc: the camera rises out through the cut-away ceiling, crosses above the wall tops and
+// drops into the next room (clearance checked for every pair of stops in tests/path.mjs). The whole flight is driven
+// by one smootherstep, so the camera only comes to rest at the two ends: no stop-and-go between rise, travel and
+// descent (the previous three-segment path halted twice mid-flight).
 const smooth = (a, b, x) => { const u = THREE.MathUtils.clamp((x - a) / (b - a), 0, 1); return u * u * (3 - 2 * u); };
-const ease = (x) => (x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2);
-export const HOLD = 0.32;
-const LIFT_Y = FLOOR_Y + 7.5;
-const _d1 = new THREE.Vector3(), _d2 = new THREE.Vector3(), _dm = new THREE.Vector3(), _p = new THREE.Vector3();
+const smoother = (x) => x * x * x * (x * (x * 6 - 15) + 10);
+export const HOLD = 0.12;
+const _d1 = new THREE.Vector3(), _d2 = new THREE.Vector3(), _dm = new THREE.Vector3(), _p = new THREE.Vector3(), _q = new THREE.Vector3();
 
 // Direction blend that never flips: spherical interpolation between two view directions.
 function slerpDir(a, b, u, out) {
@@ -109,6 +109,19 @@ function slerpDir(a, b, u, out) {
   if (th < 1e-4) return out.copy(a);
   const s = Math.sin(th);
   return out.copy(a).multiplyScalar(Math.sin((1 - u) * th) / s).addScaledVector(b, Math.sin(u * th) / s).normalize();
+}
+
+// Height of the arc above the eyes (metres), growing with the distance flown.
+export const liftFor = (dist) => Math.max(2.8, 2.2 + 0.25 * dist);
+
+// k in [0,1] -> eye. Height is one smooth arc, lerp(yA, yB) + H·sin(πk), so the camera is always rising or falling
+// (it never parks mid-flight); sideways travel is confined to the middle of the flight for rooms, k in [0.2, 0.8],
+// where the arc is already ≥ 0.59·H ≥ 1.65 m above eye height, i.e. above the 2.72 m walls.
+export function flightPoint(A, B, k, out) {
+  const d = Math.hypot(B.eye.x - A.eye.x, B.eye.z - A.eye.z), H = liftFor(d);
+  const h = smooth(A.kind === 'room' ? 0.2 : 0, B.kind === 'room' ? 0.8 : 1, k);
+  const y = THREE.MathUtils.lerp(A.eye.y, B.eye.y, k) + H * Math.sin(Math.PI * k);
+  return out.set(THREE.MathUtils.lerp(A.eye.x, B.eye.x, h), y, THREE.MathUtils.lerp(A.eye.z, B.eye.z, h));
 }
 
 export function sampleCamera(stops, t, outEye, outTarget, { reduced = false } = {}) {
@@ -120,25 +133,18 @@ export function sampleCamera(stops, t, outEye, outTarget, { reduced = false } = 
   if (f <= HOLD || A === B) { outEye.copy(A.eye); outTarget.copy(A.target); return { fov: A.fov, active: s, ev: evA, u: 0 }; }
   let u = (f - HOLD) / (1 - HOLD);
   if (reduced) u = u < 0.5 ? 0 : 1; // prefers-reduced-motion: cut instead of fly
-  const fov = A.fov + (B.fov - A.fov) * smooth(0.2, 0.8, u);
-  const ev = evA + (evB - evA) * smooth(0.2, 0.8, u);
+  const k = smoother(u);
+  const fov = A.fov + (B.fov - A.fov) * smooth(0.15, 0.85, k);
+  const ev = evA + (evB - evA) * smooth(0.15, 0.85, k);
   const dA = _d1.copy(A.target).sub(A.eye).normalize();
   const dB = _d2.copy(B.target).sub(B.eye).normalize();
   if (A.kind === 'room' || B.kind === 'room') {
-    // vertical profile: rise (0..0.3), cruise, descend (0.7..1); horizontal only while above the walls.
-    const yA = A.eye.y, yB = B.eye.y;
-    const top = Math.max(LIFT_Y, Math.min(Math.max(yA, yB), LIFT_Y + 6));
-    const y = u < 0.5 ? THREE.MathUtils.lerp(yA, top, smooth(0, 0.3, u)) : THREE.MathUtils.lerp(top, yB, smooth(0.7, 1, u));
-    // horizontal progress only while above the walls (rise is complete at 0.3, descent starts at 0.7)
-    const hA = A.kind === 'room' ? 0.3 : 0.08, hB = B.kind === 'room' ? 0.7 : 0.92;
-    const h = smooth(hA, hB, u);
-    outEye.set(THREE.MathUtils.lerp(A.eye.x, B.eye.x, h), y, THREE.MathUtils.lerp(A.eye.z, B.eye.z, h));
-    // view: tilt down towards the plan while overhead, then towards B's view
+    flightPoint(A, B, k, outEye);
+    // View: a spherical Bézier from A's view, via a look down over the plan, to B's view (one continuous turn).
     _dm.set(0, -1, 0).lerp(_p.copy(dA).add(dB).setY(0).normalize(), 0.45).normalize();
-    const look = u < 0.5 ? slerpDir(dA, _dm, ease(smooth(0, 0.5, u)), _p) : slerpDir(_dm, dB, ease(smooth(0.5, 1, u)), _p);
+    const look = slerpDir(slerpDir(dA, _dm, k, _p), slerpDir(_dm, dB, k, _q), k, _p);
     outTarget.copy(outEye).addScaledVector(look, 3);
   } else {
-    const k = ease(u);
     outEye.copy(A.eye).lerp(B.eye, k);
     const dist = THREE.MathUtils.lerp(A.target.distanceTo(A.eye), B.target.distanceTo(B.eye), k);
     outTarget.copy(outEye).addScaledVector(slerpDir(dA, dB, k, _p), dist);
