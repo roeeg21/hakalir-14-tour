@@ -184,6 +184,24 @@ await check('15 mobile layout (390x844): controls reachable, nothing off-screen'
   await m.close();
   assert(!over, 'element off-screen'); assert(panel, 'panel off-screen'); assert(!errs.length, errs[0]); return { ok: true };
 });
+await check('17 scrolling that stops between two rooms settles on a room (no camera left mid-air)', async () => {
+  await page.evaluate(() => window.__tour.goTo(3)); await page.waitForTimeout(200); await settled();
+  await page.mouse.move(720, 450);
+  await wheel(25, 22); // ~0.6 of a page: ends between two stops
+  await page.waitForTimeout(3500); await settled();
+  const r = await page.evaluate(() => ({ cur: window.__debug.st.current.cur, t: window.scrollY / (document.querySelector('.scroller').offsetHeight / window.__tour.stops.length) }));
+  assert(Math.abs(r.cur - Math.round(r.cur)) < 1e-3, `camera parked at t=${r.cur}`); return r;
+});
+await check('18 default view never path-traces (no grain)', async () => {
+  const r = await page.evaluate(async () => {
+    const pt = window.__debug.pt, orig = pt.renderSample; let calls = 0;
+    pt.renderSample = function (...a) { calls++; return orig.apply(this, a); };
+    await new Promise((res) => setTimeout(res, 2500));
+    pt.renderSample = orig;
+    return { calls, samples: window.__tour.samples };
+  });
+  assert(r.calls === 0 && r.samples === 0, JSON.stringify(r)); return r;
+});
 await check('16 no page/console errors during the run', async () => {
   const real = errors.filter((e) => !/favicon|ERR_BLOCKED|DevTools/.test(e));
   assert(!real.length, real.slice(0, 3).join(' | ')); return { errors: 0 };
