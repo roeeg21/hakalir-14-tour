@@ -202,6 +202,87 @@ await check('18 default view never path-traces (no grain)', async () => {
   });
   assert(r.calls === 0 && r.samples === 0, JSON.stringify(r)); return r;
 });
+const openTab = async (name) => {
+  if (!(await page.locator('#panel.open').count())) await page.getByRole('button', { name: 'Control panel' }).click();
+  await page.getByRole('tab', { name }).click();
+};
+const meshInfo = (name) => page.evaluate((n) => { const m = window.__debug.scene.getObjectByName(n); return m ? { color: m.material.color.getHexString(), verts: m.geometry.attributes.position.count } : null; }, name);
+const totalVerts = () => page.evaluate(() => { let n = 0; window.__debug.scene.traverse((o) => { if (o.isMesh) n += o.geometry.attributes.position.count; }); return n; });
+await check('19 object tree: one toilet gets its own material; other toilets, geometry untouched; flies to its room', async () => {
+  await page.evaluate(() => window.__tour.goTo(window.__tour.stops.indexOf('Living'))); await page.waitForTimeout(200); await settled();
+  const v0 = await totalVerts();
+  await openTab('Objects');
+  const rooms = await page.locator('.tree summary').count();
+  assert(rooms >= 8, `only ${rooms} rooms in the tree`);
+  await page.getByRole('searchbox').fill('toilet');
+  const toilets = await page.locator('.tree li[data-obj*="Toilet"]').count();
+  assert(toilets >= 2, `toilets listed: ${toilets}`);
+  await page.locator('li[data-obj="EnSuite_Toilet"] > button').click();
+  await page.waitForTimeout(300); await settled();
+  const active = await page.evaluate(() => window.__tour.stops[Math.round(window.__debug.st.current.cur)]);
+  assert(active === 'EnSuite', `camera went to ${active}`);
+  const sel = page.locator('li[data-obj="EnSuite_Toilet"] .obj-edit fieldset').filter({ hasText: 'White / ceramic' });
+  await sel.locator('select').selectOption('darkStone');
+  await page.waitForTimeout(400);
+  const own = await meshInfo('Furniture_EnSuite_Toilet|White'), shared = await meshInfo('Furniture_White'), other = await meshInfo('Furniture_Bath2_Toilet|White');
+  assert(own && own.color === '262626', `own material ${JSON.stringify(own)}`);
+  assert(shared && shared.color === 'f4f4f1', `shared white changed ${JSON.stringify(shared)}`);
+  assert(!other, 'other toilet affected');
+  const v1 = await totalVerts();
+  assert(v0 === v1, `geometry changed ${v0} -> ${v1}`);
+  await page.screenshot({ path: `shots/qa/${browserName}_object_toilet.png` });
+  return { rooms, toilets, own: own.color, shared: shared.color, verts: v1 };
+});
+await check('20 click in the model selects the object under the pointer', async () => {
+  await page.getByRole('searchbox').fill('');
+  await page.locator('li[data-obj="EnSuite_Toilet"] > button').click(); // deselect
+  const pt = await page.evaluate(() => {
+    const m = window.__debug.scene.getObjectByName('Furniture_EnSuite_Toilet|White'), cam = window.__cam;
+    m.geometry.computeBoundingBox(); const c = m.geometry.boundingBox.getCenter(m.position.clone()); c.project(cam);
+    const r = window.__debug.gl.domElement.getBoundingClientRect();
+    return { x: r.left + (c.x + 1) / 2 * r.width, y: r.top + (1 - c.y) / 2 * r.height };
+  });
+  await page.locator('.tabs .close').click(); // panel closed so it cannot cover the object
+  await page.waitForTimeout(500); // the caption slides back (200 ms transition) and must not cover the point
+  const under = await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.tagName, pt);
+  assert(under === 'CANVAS' || under === 'MAIN' || under === 'DIV', `point covered by ${under}`);
+  await page.mouse.click(pt.x, pt.y);
+  await page.waitForTimeout(300);
+  const picked = await page.locator('.tree li[aria-selected="true"]').getAttribute('data-obj');
+  assert(picked === 'EnSuite_Toilet', `picked ${picked}`);
+  const box = await page.evaluate(() => !!window.__debug.scene.getObjectByName('Selection'));
+  assert(box, 'no selection outline');
+  return { picked, at: [Math.round(pt.x), Math.round(pt.y)] };
+});
+await check('21 object edits persist across a refresh and reset cleanly', async () => {
+  await page.reload(); await ready();
+  const after = await meshInfo('Furniture_EnSuite_Toilet|White');
+  assert(after && after.color === '262626', 'not restored');
+  await openTab('Objects');
+  await page.getByRole('button', { name: 'Reset all items in this option' }).click();
+  await page.waitForTimeout(400);
+  const gone = await meshInfo('Furniture_EnSuite_Toilet|White');
+  assert(!gone, 'reset left an override');
+  await page.locator('.tabs .close').click();
+  return { restored: after.color };
+});
+await check('22 mini-map: live marker, destination highlighted in flight, room click navigates', async () => {
+  await page.evaluate(() => window.__tour.goTo(window.__tour.stops.indexOf('Living'))); await page.waitForTimeout(200); await settled();
+  const t0 = await page.locator('.mm-me').getAttribute('transform');
+  await page.evaluate(() => window.__tour.goTo(window.__tour.stops.indexOf('Kitchen')));
+  await page.waitForTimeout(450);
+  const dest = await page.locator('.mm-room.dest').getAttribute('data-room');
+  const t1 = await page.locator('.mm-me').getAttribute('transform');
+  assert(dest === 'Kitchen', `destination ${dest}`); assert(t0 !== t1, 'marker did not move');
+  await settled(); await page.waitForTimeout(200);
+  assert(!(await page.locator('.mm-room.dest').count()), 'destination still highlighted after arrival');
+  await page.locator('.mm-room[data-room="Dining"] rect').first().click();
+  await page.waitForTimeout(300); await settled();
+  const at = await page.evaluate(() => window.__tour.stops[Math.round(window.__debug.st.current.cur)]);
+  assert(at === 'Dining', `minimap click went to ${at}`);
+  await page.screenshot({ path: `shots/qa/${browserName}_minimap.png` });
+  return { dest, at };
+});
 await check('16 no page/console errors during the run', async () => {
   const real = errors.filter((e) => !/favicon|ERR_BLOCKED|DevTools/.test(e));
   assert(!real.length, real.slice(0, 3).join(' | ')); return { errors: 0 };
