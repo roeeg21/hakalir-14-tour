@@ -4,7 +4,7 @@ import OPTIONS from './data/options.json';
 import { Scene, PRESETS, QUALITY, PT_MIN } from './scene/Scene.jsx';
 import { buildShell } from './lib/shell.js';
 import { buildStops, HOLD, roomName } from './lib/tour.js';
-import { objectName } from './lib/objects.js';
+import { objectName, isOptional, isShown } from './lib/objects.js';
 import { Minimap } from './Minimap.jsx';
 import { PLAN_UP_BEARING } from './lib/plan.js';
 import { FINISHES, DEFAULT_FINISHES, LIGHT_TEMPS, lampColor, MATS, LOOKS, SLOT_LABEL } from './lib/materials.js';
@@ -56,6 +56,7 @@ export default function App() {
   const [exp, setExp] = useState({ edge: 3840, aspect: '16:9', pt: false, samples: 96, busy: false, progress: 0 });
   const camInfo = useRef({});
   const [mmOpen, setMmOpen] = useState(() => stored.minimap !== false);
+  const [dims, setDims] = useState(() => ({ on: false, wall: true, room: true, furn: true, ...(stored.dims ?? {}) }));
   const tRef = useRef(0), apiRef = useRef(null), walkKeys = useRef({}), scrollerRef = useRef(null);
   const L = tr(lang);
   const reduced = useMemo(() => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false, []);
@@ -66,8 +67,8 @@ export default function App() {
   const stop = stops[Math.min(active, stops.length - 1)];
 
   useEffect(() => {
-    try { localStorage.setItem(STORE, JSON.stringify({ option: opt, time: preset, lang, q: quality, finishes, lightTemp, mode, minimap: mmOpen })); } catch { /* private mode */ }
-  }, [opt, preset, lang, quality, realism, finishes, lightTemp, mode, mmOpen]);
+    try { localStorage.setItem(STORE, JSON.stringify({ option: opt, time: preset, lang, q: quality, finishes, lightTemp, mode, minimap: mmOpen, dims })); } catch { /* private mode */ }
+  }, [opt, preset, lang, quality, realism, finishes, lightTemp, mode, mmOpen, dims]);
   // ---- Object tree -------------------------------------------------------------------------------------------
   const objects = objectsAll[opt] ?? {};
   useEffect(() => { try { localStorage.setItem(OBJ_STORE, JSON.stringify(objectsAll)); } catch { /* private mode */ } }, [objectsAll]);
@@ -75,6 +76,13 @@ export default function App() {
   const setOv = useCallback((id, mat, ov) => setObjectsAll((all) => {
     const cur = { ...(all[opt] ?? {}) }, parts = { ...(cur[id] ?? {}) };
     if (ov && (ov.look || ov.color)) parts[mat] = ov; else delete parts[mat];
+    if (Object.keys(parts).length) cur[id] = parts; else delete cur[id];
+    return { ...all, [opt]: cur };
+  }), [opt]);
+  const setShow = useCallback((id, show) => setObjectsAll((all) => {
+    const cur = { ...(all[opt] ?? {}) }, parts = { ...(cur[id] ?? {}) };
+    // store only a difference from the default (optional items default to hidden, everything else to shown)
+    if (show === !isOptional(id)) delete parts._show; else parts._show = show;
     if (Object.keys(parts).length) cur[id] = parts; else delete cur[id];
     return { ...all, [opt]: cur };
   }), [opt]);
@@ -86,6 +94,7 @@ export default function App() {
     if (r) setOpenRooms((s0) => (s0.has(r) ? s0 : new Set(s0).add(r)));
     requestAnimationFrame(() => document.querySelector(`[data-obj="${CSS.escape(selected)}"]`)?.scrollIntoView({ block: 'nearest' }));
   }, [selected, roomOf]);
+  const optionalItems = tree.flatMap((g) => g.objects.filter((o) => isOptional(o.id)).map((o) => ({ ...o, room: g.room })));
   const colorOf = (id, mat) => { const ov = objects[id]?.[mat]; return ov?.color ?? (ov?.look ? LOOKS[ov.look].color : `#${MATS[mat].color.getHexString()}`); };
 
   useLayoutEffect(() => { document.documentElement.lang = lang; document.documentElement.dir = LANGS[lang].dir; document.title = lang === 'en' ? 'HaKalir 14 – apartment tour' : 'הקליר 14 – סיור בדירה'; }, [lang]);
@@ -248,7 +257,7 @@ export default function App() {
             <Scene S={S} stops={stops} tRef={tRef} preset={preset} realism={realism} quality={quality} mode={mode} jump={jump}
               finishes={finishes} lightTemp={lightTemp} showRef={showRef} reduced={reduced} activeIdx={active} lang={lang}
               onActive={setActive} onSamples={setSamples} onPlanPick={onPlanPick} apiRef={apiRef} walkKeys={walkKeys} onWalkRoom={onWalkRoom}
-              objects={objects} selected={selected} onObjects={setTree} onPick={onPick} camInfo={camInfo} />
+              objects={objects} selected={selected} onObjects={setTree} onPick={onPick} camInfo={camInfo} dims={dims} />
           </Suspense>
         </Canvas>
       </div>
@@ -298,6 +307,11 @@ export default function App() {
       <Minimap S={S} stops={stops} tRef={tRef} camInfo={camInfo} active={active} mode={mode} lang={lang} title={L.minimap}
         open={mmOpen} onToggle={() => setMmOpen((v) => !v)}
         onRoom={(room) => { const i = stops.findIndex((x) => x.room === room); if (i >= 0) goTo(i); }} />
+      <button className={`dims-btn ${dims.on ? 'on' : ''}`} aria-pressed={dims.on} title={L.dimsShow}
+        onClick={() => setDims((d) => ({ ...d, on: !d.on }))}>
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M3 15.5 15.5 3 21 8.5 8.5 21z M7 11.5l2 2 M9.5 9l3 3 M12 6.5l2 2 M14.5 4l1.5 1.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round" /></svg>
+        <span>{L.dims}</span>
+      </button>
 
       <aside id="panel" className={`panel-ui ${panelOpen ? 'open' : ''}`} aria-label={L.panel} dir={dir}>
         <div className="tabs" role="tablist">
@@ -322,6 +336,22 @@ export default function App() {
               <span>{L.realism}</span>
             </label>}
             {PT_LIVE && realism && <p className="note">{L.realismNote}</p>}
+            <fieldset className="dims">
+              <legend>{L.dims}</legend>
+              <label className="switch">
+                <input type="checkbox" checked={dims.on} onChange={(e) => setDims((d) => ({ ...d, on: e.target.checked }))} />
+                <span>{L.dimsShow}</span>
+              </label>
+              <div className="dims-kinds" aria-disabled={!dims.on}>
+                {['wall', 'room', 'furn'].map((k) => (
+                  <label key={k} className={`chk k-${k}`}>
+                    <input type="checkbox" disabled={!dims.on} checked={dims[k]} onChange={(e) => setDims((d) => ({ ...d, [k]: e.target.checked }))} />
+                    <i /><span>{L[`dims_${k}`]}</span>
+                  </label>
+                ))}
+              </div>
+              <p className="note">{L.dimsNote}</p>
+            </fieldset>
             <p className="hint-line">{L[`mode${mode[0].toUpperCase()}${mode.slice(1)}Hint`]}</p>
             <details className="assume">
               <summary>{L.assumptions}</summary>
@@ -355,6 +385,17 @@ export default function App() {
         {tab === 'objects' && (
           <section className="pane objects">
             <p className="note">{L.objectsNote}</p>
+            {optionalItems.length > 0 && (
+              <fieldset className="optional">
+                <legend>{L.objOptional}</legend>
+                {optionalItems.map((o) => (
+                  <label key={o.id} className="switch">
+                    <input type="checkbox" checked={isShown(o.id, objects[o.id])} onChange={(e) => { setShow(o.id, e.target.checked); if (e.target.checked) selectFromTree(o.id); }} />
+                    <span>{objectName(o.id, lang)} <small>· {o.room === 'other' ? L.objOther : roomName(o.room, lang)}</small></span>
+                  </label>
+                ))}
+              </fieldset>
+            )}
             <input type="search" className="obj-search" placeholder={L.objSearch} value={objQuery} onChange={(e) => setObjQuery(e.target.value)} aria-label={L.objSearch} />
             <div className="tree" role="tree" aria-label={L.tabObjects}>
               {tree.map((g) => {
@@ -372,13 +413,19 @@ export default function App() {
                     <ul role="group">
                       {items.map((o) => (
                         <li key={o.id} role="treeitem" aria-selected={selected === o.id} data-obj={o.id}>
-                          <button className={`obj ${selected === o.id ? 'on' : ''}`} onClick={() => selectFromTree(o.id)} aria-expanded={selected === o.id}>
-                            <span>{objectName(o.id, lang)}</span>
+                          <button className={`obj ${selected === o.id ? 'on' : ''} ${isShown(o.id, objects[o.id]) ? '' : 'off'}`} onClick={() => selectFromTree(o.id)} aria-expanded={selected === o.id}>
+                            <span>{objectName(o.id, lang)}{isOptional(o.id) && <small className="opt-tag"> · {L.objOptionalOne}</small>}</span>
                             <span className="chips" aria-hidden="true">{o.slots.map((m) => <i key={m} style={{ background: colorOf(o.id, m) }} />)}</span>
                             {objects[o.id] && <em title={L.objEditedOne}>●</em>}
                           </button>
                           {selected === o.id && (
                             <div className="obj-edit">
+                              {!o.id.startsWith('floor:') && (
+                                <label className="switch">
+                                  <input type="checkbox" checked={isShown(o.id, objects[o.id])} onChange={(e) => setShow(o.id, e.target.checked)} />
+                                  <span>{L.objShow}</span>
+                                </label>
+                              )}
                               {o.slots.map((m) => {
                                 const ov = objects[o.id]?.[m] ?? {};
                                 return (

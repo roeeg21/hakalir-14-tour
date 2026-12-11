@@ -11,8 +11,10 @@ import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
 import { GenerateMeshBVHWorker } from 'three-mesh-bvh/worker';
-import { MATS, PT_READ, FINISHES, LOOKS, applyFinish, lampColor as lampColorOf, setMaxAnisotropy, makeObjectMaterial, disposeObjectMaterial } from '../lib/materials.js';
-import { buildObjectTree } from '../lib/objects.js';
+import { MATS, PT_READ, FINISHES, LOOKS, applyFinish, lampColor as lampColorOf, setMaxAnisotropy, makeObjectMaterial, disposeObjectMaterial, brushed } from '../lib/materials.js';
+import { buildObjectTree, isShown } from '../lib/objects.js';
+import { buildDims } from '../lib/dims.js';
+import Dimensions from './Dimensions.jsx';
 import { buildShell } from '../lib/shell.js';
 import { buildFurniture } from '../lib/furniture.js';
 import { buildSite } from '../lib/site.js';
@@ -34,7 +36,7 @@ export const QUALITY = {
 
 const EYE_WALK = 160; // cm, standing eye height
 const BLEND_S = 0.8; // seconds to blend the camera between navigation modes
-const METALS = [MATS.Steel, MATS.Bronze];
+const METALS = [MATS.Steel, MATS.Bronze, MATS.Chrome];
 // Live path tracing (opt-in): measured on an M3 Pro, one sample of this scene at 1323x826 costs ~0.6 s of GPU time,
 // so the image is only shown once PT_MIN samples have been accumulated (it is never shown grainy), and every sample is
 // split into PT_TILES x PT_TILES tiles (~10 ms each) so a frame never stalls.
@@ -84,7 +86,7 @@ function RefOverlay({ S }) {
 const disposeList = (list) => list.forEach(({ geometry }) => geometry.dispose());
 
 export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, finishes, lightTemp, showRef, reduced, activeIdx, lang,
-  onActive, onSamples, onPlanPick, apiRef, walkKeys, onWalkRoom, objects, selected, onObjects, onPick, camInfo }) {
+  onActive, onSamples, onPlanPick, apiRef, walkKeys, onWalkRoom, objects, selected, onObjects, onPick, camInfo, dims }) {
   const { gl, scene, camera, size, setDpr, viewport } = useThree();
   const P = PRESETS[preset];
   const Q = QUALITY[quality] ?? QUALITY.high;
@@ -109,6 +111,7 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
   const [envReady, setEnvReady] = useState(0);
 
   useEffect(() => { setMaxAnisotropy(Math.min(16, gl.capabilities.getMaxAnisotropy())); }, [gl]);
+  useEffect(() => { brushed(MATS.Steel, 0.42); brushed(MATS.Chrome, 0.12); }, []); // brushed-metal grain (procedural)
 
   // ---- Finishes and lamp colour ------------------------------------------------------------------------
   // Applied during render (not in an effect) so per-object materials cloned below start from the current finish.
@@ -295,7 +298,7 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
   const objMats = useMemo(() => {
     const store = objStore.current, next = {}, live = new Set(), finSig = JSON.stringify(finishes);
     for (const [tag, parts] of Object.entries(objects ?? {})) for (const [mat, ov] of Object.entries(parts ?? {})) {
-      if (!ov || (!ov.look && !ov.color) || !MATS[mat]) continue;
+      if (mat.startsWith('_') || !ov || (!ov.look && !ov.color) || !MATS[mat]) continue;
       const key = `${tag}|${mat}`, sig = ov.look ? `look:${ov.look}` : `fin:${finSig}`;
       live.add(key);
       let e = store.get(key);
@@ -309,8 +312,15 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
   }, [objects, finishes]);
   useEffect(() => { retired.current.splice(0).forEach(disposeObjectMaterial); st.current.ptMat = true; st.current.force = 60; }, [objMats, objects]);
   useEffect(() => () => { objStore.current.forEach((e) => disposeObjectMaterial(e.m)); objStore.current.clear(); }, []);
-  const objKeys = Object.keys(objMats).sort().join(',');
-  const keyOf = (mat, tag) => (objMatsRef.current[`${tag}|${mat}`] ? `${tag}|${mat}` : mat);
+  // Hidden objects (switched off in the Objects tab; optional items are off until switched on) are left out.
+  const hiddenRef = useRef(new Set());
+  const hiddenSig = useMemo(() => {
+    const h = new Set(furn.batch.tags.filter((t) => !isShown(t, objects?.[t])));
+    hiddenRef.current = h;
+    return [...h].sort().join(',');
+  }, [furn, objects]);
+  const objKeys = Object.keys(objMats).sort().join(',') + '#' + hiddenSig;
+  const keyOf = (mat, tag) => (hiddenRef.current.has(tag) ? null : objMatsRef.current[`${tag}|${mat}`] ? `${tag}|${mat}` : mat);
   const shellMain = useMemo(() => shell.mainBatch.merged(keyOf, true), [shell, objKeys]); // eslint-disable-line react-hooks/exhaustive-deps
   const furnMerged = useMemo(() => furn.batch.merged(keyOf, true), [furn, objKeys]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => () => disposeList(shellMain), [shellMain]);
@@ -332,6 +342,18 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
     return h;
   }, [selected, batchOf]);
   useEffect(() => { st.current.force = 60; return () => { selBox?.geometry.dispose(); selBox?.material.dispose(); }; }, [selBox]);
+
+  // Dimensions view (walls, rooms, furniture); hidden objects are left out.
+  const dimItems = useMemo(() => {
+    if (!dims?.on) return null;
+    const box = new THREE.Box3(), bounds = [];
+    for (const t of furn.batch.tags) if (t?.startsWith('opt:')) {
+      furn.batch.bounds(t, box);
+      if (!box.isEmpty()) bounds.push([t, [box.min.x / CM, box.min.z / CM, box.max.x / CM, box.max.z / CM, (box.min.y - FLOOR_Y) / CM, (box.max.y - FLOOR_Y) / CM]]);
+    }
+    return buildDims(S, bounds, (id) => !isShown(id, objects?.[id]));
+  }, [dims?.on, S, furn, objects]);
+  useEffect(() => { st.current.force = 60; }, [dimItems, dims]);
   // Click (not drag) on the 3D view selects the object under the pointer.
   useEffect(() => {
     const ray = new THREE.Raycaster(), ndc = new THREE.Vector2();
@@ -356,7 +378,7 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
     return () => { window.removeEventListener('pointerdown', pd); window.removeEventListener('pointerup', pu); };
   }, [gl, camera, scene, furn, shell, onPick]);
 
-  useEffect(() => { window.__debug = { MATS, scene, pt, gl, composer, camera, st, resetPT: () => { st.current.ptKey = ''; } }; window.__cam = camera; }, [scene, pt, gl, composer, camera]);
+  useEffect(() => { window.__debug = { MATS, scene, pt, gl, composer, camera, st, furn, shell, S, Box3: THREE.Box3, resetPT: () => { st.current.ptKey = ''; } }; window.__cam = camera; }, [scene, pt, gl, composer, camera, furn, shell, S]);
 
   // ---- Mode switching: start a blend from the current camera pose and initialise the new controller.
   // Layout effect: runs in the commit, before the next animation frame can render the new mode unblended. ----------
@@ -447,6 +469,7 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
           const ao = composer.__ao.enabled; composer.__ao.enabled = true;
           if (ceilRef.current) ceilRef.current.visible = camera.position.y < FLOOR_Y + 2.6;
           const sel = scene.getObjectByName('Selection'); if (sel) sel.visible = false;
+          const dimG = scene.getObjectByName('Dimensions'); if (dimG && pathTraced) dimG.visible = false;
           let blob;
           if (pathTraced) {
             const pv = portalRef.current.visible, glazing = scene.getObjectByName('Glazing');
@@ -497,6 +520,7 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
           composer.setPixelRatio(prev.dpr); composer.setSize(prev.w, prev.h); composer.__ao.setSize(prev.w, prev.h);
           pt.renderScale = prev.scale; pt.tiles.copy(prev.tiles); pt.fadeDuration = prev.fade; pt.minSamples = prev.min;
           const sel2 = scene.getObjectByName('Selection'); if (sel2) sel2.visible = true;
+          const dimG2 = scene.getObjectByName('Dimensions'); if (dimG2) dimG2.visible = true;
           s.ptKey = ''; s.busy = false;
         }
       },
@@ -693,6 +717,7 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
   }, 1);
 
   const labels = useMemo(() => shell.labels.filter((l) => l.area > 1.2), [shell]);
+  const labelAvoid = useMemo(() => labels.map((l) => [new THREE.Vector3(l.x * CM, FLOOR_Y + 0.05, l.y * CM), 96, 44]), [labels]);
 
   return (
     <>
@@ -722,6 +747,7 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
         </group>
         <Merged list={furnMerged} name="Furniture" mats={objMats} />
         {selBox && <primitive object={selBox} />}
+        {dimItems && <Dimensions S={S} items={dimItems} show={dims} dpr={gl.getPixelRatio()} avoid={mode === 'plan' ? labelAvoid : null} focus={mode === 'tour' ? stops[activeIdx]?.room ?? null : null} />}
         <Merged list={furn.glass} name="FurnitureGlass" cast={false} />
         {furn.plants.map((p, i) => <Plant key={p.name} {...p} idx={i} />)}
       </group>

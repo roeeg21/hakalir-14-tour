@@ -142,6 +142,12 @@ html[dir='rtl'] .tree details[open] > summary::before { transform: rotate(-90deg
 .palette button { width: 20px; height: 20px; border-radius: 3px; border: 1px solid rgba(0, 0, 0, 0.2); }
 .palette button.on { box-shadow: 0 0 0 2px var(--paper), 0 0 0 3px var(--ink); }
 .palette input[type='color'] { width: 28px; height: 22px; padding: 0; border: 1px solid var(--hair); border-radius: 3px; background: none; cursor: pointer; }
+.obj.off > span:first-child { opacity: 0.45; text-decoration: line-through; }
+.opt-tag { font-size: 11px; color: var(--bronze); }
+.obj.on .opt-tag { color: #e9c9a6; }
+.optional { border: 1px solid var(--hair); border-radius: 3px; margin: 0; padding: 8px 10px 10px; display: flex; flex-direction: column; gap: 7px; }
+.optional legend { padding: 0 4px; font-size: 12px; font-weight: 600; color: var(--ink-2); }
+.optional small { color: var(--pencil); }
 .ghost.small { padding: 4px 8px; font-size: 12px; border-color: var(--hair); }
 
 /* ---- Mini-map ---- */
@@ -235,3 +241,16 @@ html.panel-open .caption { inset-inline-end: calc(var(--gap) * 2 + var(--panel-w
   .mm-room.dest rect { animation: none; }
   html { scroll-behavior: auto; }
 }
+
+/* Dimensions */
+.dims { border: 1px solid var(--hair); border-radius: 3px; margin: 10px 0; padding: 8px 10px 10px; display: flex; flex-direction: column; gap: 8px; }
+.dims legend { padding: 0 4px; font-size: 12px; font-weight: 600; color: var(--ink-2); }
+.dims-kinds { display: flex; flex-direction: column; gap: 5px; padding-inline-start: 4px; }
+.dims-kinds[aria-disabled='true'] { opacity: 0.5; }
+.dims .chk { display: flex; align-items: center; gap: 7px; font-size: 13px; cursor: pointer; }
+.dims .chk i { width: 14px; height: 3px; border-radius: 2px; }
+.dims .k-wall i { background: #9a5b25; } .dims .k-room i { background: #2b5c8a; } .dims .k-furn i { background: #1f2428; }
+.dims-btn { position: fixed; top: 64px; inset-inline-end: 12px; z-index: 6; display: flex; align-items: center; gap: 6px; height: 34px; padding: 0 11px;
+  background: rgba(245, 243, 239, 0.94); color: var(--ink); border: 1px solid var(--hair); border-radius: 3px; font: 600 12.5px var(--sans); cursor: pointer; box-shadow: 0 2px 8px rgba(0,0,0,0.15); }
+.dims-btn.on { background: var(--ink); color: #f5f3ef; border-color: var(--ink); }
+@media (max-width: 640px) { .dims-btn span { display: none; } .dims-btn { padding: 0 8px; } }
