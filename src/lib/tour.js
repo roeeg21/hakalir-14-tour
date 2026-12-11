@@ -102,6 +102,8 @@ const smoother = (x) => x * x * x * (x * (x * 6 - 15) + 10);
 export const HOLD = 0.12;
 const _d1 = new THREE.Vector3(), _d2 = new THREE.Vector3(), _dm = new THREE.Vector3(), _p = new THREE.Vector3(), _q = new THREE.Vector3();
 
+const wrapAngle = (a) => Math.atan2(Math.sin(a), Math.cos(a));
+
 // Direction blend that never flips: spherical interpolation between two view directions.
 function slerpDir(a, b, u, out) {
   const dot = THREE.MathUtils.clamp(a.dot(b), -1, 1);
@@ -140,10 +142,29 @@ export function sampleCamera(stops, t, outEye, outTarget, { reduced = false } = 
   const dB = _d2.copy(B.target).sub(B.eye).normalize();
   if (A.kind === 'room' || B.kind === 'room') {
     flightPoint(A, B, k, outEye);
-    // View: a spherical Bézier from A's view, via a look down over the plan, to B's view (one continuous turn).
-    _dm.set(0, -1, 0).lerp(_p.copy(dA).add(dB).setY(0).normalize(), 0.45).normalize();
-    const look = slerpDir(slerpDir(dA, _dm, k, _p), slerpDir(_dm, dB, k, _q), k, _p);
-    outTarget.copy(outEye).addScaledVector(look, 3);
+    // View: heading turns smoothly from A's view, through the direction of travel, to B's view (Bézier on unwrapped
+    // angles, so the shortest turns and no sudden spin); while above the walls the view tilts down towards the
+    // destination room, so you always see where you are going. (A look-at point that passed under the camera made the
+    // view spin by up to 136° in a frame, measured in tests/orient.mjs.)
+    const yawA = Math.atan2(dA.x, dA.z), yawB = Math.atan2(dB.x, dB.z);
+    const yawT = Math.atan2(B.eye.x - A.eye.x, B.eye.z - A.eye.z);
+    let d1 = wrapAngle(yawT - yawA);
+    if (Math.abs(d1) > 2.6) {
+      // Near U-turn: either way is about as long, so turn towards the inside of the flat (the side facing the
+      // midpoint of both rooms' view targets) instead of sweeping across an outside wall.
+      const cx = (A.target.x + B.target.x) / 2 - A.eye.x, cz = (A.target.z + B.target.z) / 2 - A.eye.z;
+      const alt = d1 - Math.sign(d1) * 2 * Math.PI;
+      const score = (d) => Math.sin(yawA + d / 2) * cx + Math.cos(yawA + d / 2) * cz;
+      if (score(alt) > score(d1)) d1 = alt;
+    }
+    const a1 = yawA + d1, a2 = a1 + wrapAngle(yawB - a1), k1 = 1 - k;
+    const yaw = k1 * k1 * yawA + 2 * k * k1 * a1 + k * k * a2;
+    const pA = Math.asin(THREE.MathUtils.clamp(dA.y, -1, 1)), pB = Math.asin(THREE.MathUtils.clamp(dB.y, -1, 1));
+    const hDest = Math.hypot(B.eye.x - outEye.x, B.eye.z - outEye.z), above = outEye.y - FLOOR_Y - 0.5;
+    const pDest = -Math.atan2(above, Math.max(hDest, 0.45 * above)); // ≤ ~66° down
+    const w = smooth(0.15, 0.9, outEye.y - Math.max(A.eye.y, B.eye.y)); // metres climbed above eye height
+    const pitch = THREE.MathUtils.lerp(THREE.MathUtils.lerp(pA, pB, k), pDest, w);
+    outTarget.set(Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch)).multiplyScalar(3).add(outEye);
   } else {
     outEye.copy(A.eye).lerp(B.eye, k);
     const dist = THREE.MathUtils.lerp(A.target.distanceTo(A.eye), B.target.distanceTo(B.eye), k);
