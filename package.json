@@ -10,7 +10,9 @@
     "test": "node tests/tour.mjs",
     "assets": "node scripts/fetch-assets.mjs",
     "predev": "node scripts/fetch-assets.mjs",
-    "prebuild": "node scripts/fetch-assets.mjs"
+    "prebuild": "node scripts/fetch-assets.mjs",
+    "test:qa": "node tests/qa.mjs browser=chromium && node tests/qa.mjs browser=webkit",
+    "test:perf": "node tests/perf.mjs label=current browser=chromium"
   },
   "dependencies": {
     "@fontsource/assistant": "5.3.1",

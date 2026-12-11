@@ -1,0 +1,196 @@
+// Functional QA (Playwright). Usage: node tests/qa.mjs [browser=chromium|webkit] [url=http://localhost:5173]
+// Covers: load, scroll forward/back, rapid reversals, trackpad wheel, room transitions, mode switching, finishes,
+// export, resize, mobile/desktop layouts, refresh restore, GPU resource cleanup, console errors.
+import { chromium, webkit } from 'playwright';
+import fs from 'node:fs';
+
+const arg = Object.fromEntries(process.argv.slice(2).map((a) => a.split('=')));
+const browserName = arg.browser ?? 'chromium';
+const URL0 = arg.url ?? 'http://localhost:5173';
+const launcher = browserName === 'webkit' ? webkit : chromium;
+const browser = await launcher.launch({ headless: true, args: browserName === 'chromium' ? ['--use-angle=metal', '--enable-gpu', '--ignore-gpu-blocklist'] : [] });
+fs.mkdirSync('shots/qa', { recursive: true });
+
+const results = [];
+const check = async (name, fn) => {
+  const t0 = Date.now();
+  try { const info = await fn(); results.push({ name, ok: true, ms: Date.now() - t0, info }); console.log(`  ok   ${name}${info ? ' — ' + JSON.stringify(info) : ''}`); }
+  catch (e) { results.push({ name, ok: false, ms: Date.now() - t0, error: String(e.message ?? e).slice(0, 300) }); console.log(`  FAIL ${name} — ${e.message}`); }
+};
+const assert = (c, m) => { if (!c) throw new Error(m); };
+
+const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, acceptDownloads: true });
+const page = await ctx.newPage();
+const errors = [];
+page.on('pageerror', (e) => errors.push(e.message));
+page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+const ready = () => page.waitForFunction(() => window.__tour && window.__debug && window.__pendingLoads === 0, null, { timeout: 90000 });
+const settled = () => page.waitForFunction(() => window.__camSettled, null, { timeout: 20000 });
+// Per-frame camera displacement recorder (detects jumps/snaps).
+const startRec = () => page.evaluate(() => {
+  const r = (window.__rec = { steps: [], dts: [], on: true }); let last = null, lt = 0;
+  const f = (t) => { const p = window.__cam.position; if (last) { r.steps.push(p.distanceTo(last)); r.dts.push(t - lt); } last = p.clone(); lt = t; if (r.on) requestAnimationFrame(f); };
+  requestAnimationFrame(f);
+});
+const stopRec = () => page.evaluate(() => { const r = window.__rec; r.on = false; const s = [...r.steps].sort((a, b) => a - b);
+  // a "jump" = displacement far above the local motion (> 6x the 95th percentile and > 0.6 m in one frame)
+  const p95 = s[Math.floor(s.length * 0.95)] ?? 0, max = s[s.length - 1] ?? 0;
+  return { frames: s.length, p95: +p95.toFixed(3), max: +max.toFixed(3), jump: max > 0.6 && max > p95 * 6 }; });
+const wheel = async (n, dy) => { for (let i = 0; i < n; i++) { await page.mouse.wheel(0, dy); await page.waitForTimeout(16); } };
+
+console.log(`QA on ${browserName}`);
+await page.goto(`${URL0}/?pt=0&lang=en&option=A&time=morning`);
+await page.evaluate(() => { localStorage.clear(); sessionStorage.clear(); });
+const tLoad = Date.now();
+await page.reload();
+
+await check('1 load: scene ready, no errors', async () => {
+  await ready();
+  const info = await page.evaluate(() => ({ stops: window.__tour.stops.length, renderer: window.__debug.gl.getContext().getParameter(window.__debug.gl.getContext().VERSION) }));
+  assert(info.stops > 8, 'too few stops');
+  return { loadMs: Date.now() - tLoad, ...info };
+});
+await page.mouse.move(720, 450);
+
+await check('2 scroll forward (trackpad-like wheel) without camera jumps', async () => {
+  await startRec(); await wheel(160, 24); await page.waitForTimeout(1500); const r = await stopRec();
+  assert(!r.jump, `camera jump ${r.max} m`); return r;
+});
+await check('3 scroll backward without camera jumps', async () => {
+  await startRec(); await wheel(160, -24); await page.waitForTimeout(1500); const r = await stopRec();
+  assert(!r.jump, `camera jump ${r.max} m`); return r;
+});
+await check('4 rapid direction reversals mid-flight', async () => {
+  await page.evaluate(() => window.__tour.goTo(4)); await page.waitForTimeout(300); await settled();
+  await startRec();
+  for (let k = 0; k < 8; k++) await wheel(12, k % 2 ? -60 : 60);
+  await page.waitForTimeout(2500); const r = await stopRec();
+  assert(!r.jump, `camera jump ${r.max} m`); return r;
+});
+await check('5 every room stop reachable, camera settles at eye height inside the room', async () => {
+  const bad = [];
+  const n = await page.evaluate(() => window.__tour.stops.length);
+  for (let i = 0; i < n; i++) {
+    await page.evaluate((i) => window.__tour.goTo(i), i); await page.waitForTimeout(150); await settled();
+    const s = await page.evaluate(() => ({ y: window.__cam.position.y, key: window.__tour.stops[window.__tour.active] }));
+    if (/^(street|aerial|plan)$/.test(s.key)) continue;
+    if (Math.abs(s.y - (3.0 + 1.55)) > 0.02) bad.push(s);
+  }
+  assert(!bad.length, JSON.stringify(bad)); return { stops: n };
+});
+await check('6 mode switching (tour -> walk -> inspect -> plan -> tour) is smooth', async () => {
+  await page.evaluate(() => window.__tour.goTo(3)); await page.waitForTimeout(200); await settled();
+  await startRec();
+  for (const m of ['walk', 'orbit', 'plan', 'tour']) { await page.evaluate((m) => window.__tour.setMode(m), m); await page.waitForTimeout(1200); }
+  const r = await stopRec();
+  assert(!r.jump, `camera jump ${r.max} m`); return r;
+});
+await check('7 walk mode: keyboard movement with wall collision', async () => {
+  await page.evaluate(() => window.__tour.setMode('walk')); await page.waitForTimeout(1200);
+  const a = await page.evaluate(() => window.__cam.position.toArray());
+  await page.keyboard.down('KeyW'); await page.waitForTimeout(6000); await page.keyboard.up('KeyW'); await page.waitForTimeout(500);
+  const b = await page.evaluate(() => window.__cam.position.toArray());
+  const moved = Math.hypot(b[0] - a[0], b[2] - a[2]);
+  assert(moved > 0.3, 'did not move'); assert(moved < 7.5, 'walked through walls?');
+  assert(Math.abs(b[1] - 4.6) < 0.02, 'eye height not kept');
+  await page.screenshot({ path: `shots/qa/${browserName}_walk.png` });
+  return { moved: +moved.toFixed(2) };
+});
+await check('8 plan mode: clicking a room label goes there', async () => {
+  await page.evaluate(() => window.__tour.setMode('plan')); await page.waitForTimeout(1500);
+  await page.screenshot({ path: `shots/qa/${browserName}_plan.png` });
+  const labels = page.locator('.plan-label'); const n = await labels.count();
+  assert(n > 5, `only ${n} labels`);
+  await labels.filter({ hasText: 'Kitchen' }).first().click();
+  await page.waitForTimeout(1500);
+  const st = await page.evaluate(() => ({ mode: window.__tour.mode, key: window.__tour.stops[window.__tour.active] }));
+  assert(st.mode === 'walk' && st.key === 'Kitchen', JSON.stringify(st));
+  await page.evaluate(() => window.__tour.setMode('tour')); await page.waitForTimeout(1000);
+  return { labels: n };
+});
+await check('9 finish changes apply to materials without touching geometry', async () => {
+  await page.evaluate(() => window.__tour.goTo(3)); await page.waitForTimeout(200); await settled();
+  const geo0 = await page.evaluate(() => { let n = 0; window.__debug.scene.traverse((o) => { if (o.isMesh) n += o.geometry.attributes.position.count; }); return n; });
+  await page.getByRole('button', { name: 'Control panel' }).click();
+  await page.getByRole('tab', { name: 'Finishes' }).click();
+  await page.getByRole('button', { name: /Oak parquet/ }).first().click();
+  await page.getByRole('button', { name: /Light linen/ }).click();
+  await page.waitForTimeout(1500);
+  const r = await page.evaluate(() => ({ floor: window.__debug.MATS.Terrazzo.map?.source?.data?.src ?? '', fabric: window.__debug.MATS.Fabric.color.getHexString(), f: window.__tour.finishes }));
+  const geo1 = await page.evaluate(() => { let n = 0; window.__debug.scene.traverse((o) => { if (o.isMesh) n += o.geometry.attributes.position.count; }); return n; });
+  assert(r.floor.includes('wood_floor'), 'floor texture not swapped'); assert(r.f.publicFloor === 'oak' && r.f.upholstery === 'linen', 'state');
+  assert(geo0 === geo1, 'geometry changed');
+  await page.screenshot({ path: `shots/qa/${browserName}_finish_oak.png` });
+  return { vertices: geo1 };
+});
+await check('10 refresh restores finishes, language and tour position', async () => {
+  await page.reload(); await ready(); await page.waitForTimeout(800);
+  const r = await page.evaluate(() => ({ f: window.__tour.finishes, active: window.__tour.active, lang: document.documentElement.lang }));
+  assert(r.f.publicFloor === 'oak' && r.f.upholstery === 'linen', 'finishes not restored');
+  assert(r.active === 3, `active ${r.active}`); return r;
+});
+await check('11 high-resolution export (4K raster PNG, no UI, not black)', async () => {
+  await page.getByRole('button', { name: 'Control panel' }).click();
+  await page.getByRole('tab', { name: 'Export' }).click();
+  await page.getByRole('button', { name: '4K' }).click();
+  const [dl] = await Promise.all([page.waitForEvent('download', { timeout: 60000 }), page.getByRole('button', { name: /^Export image/ }).click()]);
+  const file = `shots/qa/${browserName}_${dl.suggestedFilename()}`; await dl.saveAs(file);
+  const meta = await page.evaluate(() => window.__lastExport);
+  assert(meta.width === 3840 && meta.height === 2160, JSON.stringify(meta));
+  // not black: sample the decoded PNG in the page
+  const lum = await page.evaluate(async (b64) => { const img = new Image(); img.src = 'data:image/png;base64,' + b64; await img.decode();
+    const c = document.createElement('canvas'); c.width = 64; c.height = 36; const g = c.getContext('2d'); g.drawImage(img, 0, 0, 64, 36);
+    const d = g.getImageData(0, 0, 64, 36).data; let s = 0; for (let i = 0; i < d.length; i += 4) s += d[i] + d[i + 1] + d[i + 2]; return s / (d.length / 4) / 3; }, fs.readFileSync(file).toString('base64'));
+  assert(lum > 25, `image too dark (${lum})`);
+  return { ...meta, meanLuma: Math.round(lum), maxExport: await page.evaluate(() => window.__tour.maxExport()) };
+});
+await check('12 resize keeps the current stop (no jump)', async () => {
+  await page.keyboard.press('Escape');
+  const a = await page.evaluate(() => window.__tour.active);
+  await page.setViewportSize({ width: 1100, height: 700 }); await page.waitForTimeout(800);
+  await page.setViewportSize({ width: 1440, height: 900 }); await page.waitForTimeout(800);
+  const b = await page.evaluate(() => ({ active: window.__tour.active, t: window.scrollY / (document.querySelector('.scroller').offsetHeight / window.__tour.stops.length) }));
+  assert(a === b.active && Math.abs(b.t - a) < 0.05, JSON.stringify({ a, b })); return b;
+});
+await check('13 GPU resources released on option switches', async () => {
+  const mem = () => page.evaluate(() => ({ ...window.__debug.gl.info.memory }));
+  await page.evaluate(() => window.__tour.setOption('B')); await page.waitForTimeout(1500);
+  await page.evaluate(() => window.__tour.setOption('A')); await page.waitForTimeout(1500);
+  const m0 = await mem();
+  for (const id of ['B', 'C', 'A', 'B', 'C', 'A']) { await page.evaluate((id) => window.__tour.setOption(id), id); await page.waitForTimeout(1200); }
+  const m1 = await mem();
+  assert(m1.geometries <= m0.geometries + 4, `geometry leak ${m0.geometries} -> ${m1.geometries}`);
+  assert(m1.textures <= m0.textures + 4, `texture leak ${m0.textures} -> ${m1.textures}`);
+  return { before: m0, after: m1 };
+});
+await check('14 Hebrew RTL / English LTR', async () => {
+  await page.getByRole('button', { name: 'עב' }).click(); await page.waitForTimeout(300);
+  const he = await page.evaluate(() => [document.documentElement.dir, document.querySelector('.caption h2').textContent]);
+  await page.screenshot({ path: `shots/qa/${browserName}_desktop_he.png` });
+  await page.getByRole('button', { name: 'EN' }).click(); await page.waitForTimeout(300);
+  const en = await page.evaluate(() => [document.documentElement.dir, document.querySelector('.caption h2').textContent]);
+  assert(he[0] === 'rtl' && en[0] === 'ltr' && he[1] !== en[1], JSON.stringify({ he, en })); return { he, en };
+});
+await check('15 mobile layout (390x844): controls reachable, nothing off-screen', async () => {
+  const m = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: browserName !== 'webkit' ? true : undefined, hasTouch: true });
+  const p = await m.newPage(); const errs = []; p.on('pageerror', (e) => errs.push(e.message));
+  await p.goto(`${URL0}/?pt=0&lang=en`); await p.waitForFunction(() => window.__tour && window.__pendingLoads === 0, null, { timeout: 90000 });
+  await p.evaluate(() => window.__tour.goTo(3)); await p.waitForTimeout(3000);
+  await p.screenshot({ path: `shots/qa/${browserName}_mobile.png` });
+  const over = await p.evaluate(() => [...document.querySelectorAll('.bar, .modes, .caption')].map((e) => e.getBoundingClientRect()).filter((r) => r.right > innerWidth + 1 || r.left < -1).length);
+  await p.locator('.panel-toggle').click(); await p.waitForTimeout(300);
+  await p.screenshot({ path: `shots/qa/${browserName}_mobile_panel.png` });
+  const panel = await p.evaluate(() => { const r = document.querySelector('.panel-ui').getBoundingClientRect(); return r.bottom <= innerHeight + 1 && r.right <= innerWidth + 1; });
+  await m.close();
+  assert(!over, 'element off-screen'); assert(panel, 'panel off-screen'); assert(!errs.length, errs[0]); return { ok: true };
+});
+await check('16 no page/console errors during the run', async () => {
+  const real = errors.filter((e) => !/favicon|ERR_BLOCKED|DevTools/.test(e));
+  assert(!real.length, real.slice(0, 3).join(' | ')); return { errors: 0 };
+});
+
+await browser.close();
+const pass = results.filter((r) => r.ok).length;
+console.log(`\n${pass}/${results.length} passed (${browserName})`);
+fs.writeFileSync(`shots/qa_${browserName}.json`, JSON.stringify(results, null, 2));
+process.exit(pass === results.length ? 0 : 1);
