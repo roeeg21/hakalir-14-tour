@@ -232,3 +232,63 @@ export function lampColor(K) {
   return c.multiplyScalar(1 / m);
 }
 export const LIGHT_TEMPS = [2700, 3000, 4000];
+
+// ---- Per-object materials (object tree) ------------------------------------------------------------------
+// A library of generic looks the user can put on any single object (toilet, sink, bed, a room's floor...). These are
+// visualisation choices, not specified products: colours are free, and textures are the same CC0 scans as above.
+export const LOOKS = {
+  paint: { label: { he: 'צבע מט', en: 'Matt paint' }, color: '#e8e4dc', roughness: 0.85 },
+  lacquer: { label: { he: 'לכה מבריקה', en: 'Gloss lacquer' }, color: '#f2f1ed', roughness: 0.18 },
+  ceramic: { label: { he: 'קרמיקה מזוגגת', en: 'Glazed ceramic' }, color: '#f4f4f1', roughness: 0.08 },
+  oak: { label: { he: 'אלון', en: 'Oak' }, tex: 'oak', color: '#ffffff', roughness: 0.55, normal: 0.3 },
+  smokedOak: { label: { he: 'אלון מעושן', en: 'Smoked oak' }, tex: 'oak', color: '#7b6551', roughness: 0.55, normal: 0.3 },
+  walnut: { label: { he: 'אגוז', en: 'Walnut' }, tex: 'oak', color: '#6e4b34', roughness: 0.5, normal: 0.3 },
+  birch: { label: { he: 'בירץ', en: 'Birch' }, tex: 'birch', color: '#ffffff', roughness: 0.6, normal: 0.25 },
+  steel: { label: { he: 'נירוסטה', en: 'Stainless steel' }, color: '#c4c4c0', metalness: 1, roughness: 0.34 },
+  chrome: { label: { he: 'כרום', en: 'Chrome' }, color: '#e4e4e2', metalness: 1, roughness: 0.08 },
+  brass: { label: { he: 'פליז מוברש', en: 'Brushed brass' }, color: '#b8955c', metalness: 1, roughness: 0.32 },
+  blackMetal: { label: { he: 'מתכת שחורה', en: 'Black metal' }, color: '#232323', metalness: 0.6, roughness: 0.45 },
+  marble: { label: { he: 'שיש', en: 'Marble' }, tex: 'marble', color: '#ffffff', roughness: 0.25, normal: 0.2 },
+  darkStone: { label: { he: 'אבן כהה', en: 'Dark stone' }, color: '#262626', roughness: 0.35 },
+  terrazzo: { label: { he: 'טרצו', en: 'Terrazzo' }, tex: 'terrazzo', color: '#ffffff', roughness: 0.45, normal: 0.4 },
+  microcement: { label: { he: 'מיקרוטופינג', en: 'Microcement' }, tex: 'facade', color: '#c9c4ba', roughness: 0.7, normal: 0.3 },
+  tile: { label: { he: 'אריח', en: 'Tile' }, tex: 'tile', color: '#e9e6df', roughness: 0.3, normal: 0.5 },
+  parquet: { label: { he: 'פרקט אלון', en: 'Oak parquet' }, tex: 'oakFloor', color: '#ffffff', roughness: 0.55, normal: 0.6 },
+  carpet: { label: { he: 'שטיח', en: 'Carpet' }, tex: 'carpet', color: '#cfc6b4', roughness: 1, normal: 0.4 },
+  linen: { label: { he: 'פשתן', en: 'Linen' }, tex: 'linen', diffuse: false, color: '#e7e1d5', roughness: 0.95, normal: 0.6 },
+  weave: { label: { he: 'אריג', en: 'Woven fabric' }, tex: 'fabric', diffuse: false, color: '#8d8a82', roughness: 0.95, normal: 0.8 },
+  leather: { label: { he: 'עור', en: 'Leather' }, tex: 'leather', diffuse: false, color: '#8a5a36', roughness: 0.5, normal: 0.5 },
+};
+// Which part of an object a spec material is (labels in the object editor).
+export const SLOT_LABEL = {
+  Birch: { he: 'גוף (עץ)', en: 'Body (wood)' }, Oak: { he: 'עץ', en: 'Wood' }, Steel: { he: 'מתכת', en: 'Metal' },
+  Black: { he: 'חלקים כהים', en: 'Dark parts' }, White: { he: 'לבן / קרמיקה', en: 'White / ceramic' }, Stone: { he: 'משטח אבן', en: 'Stone top' },
+  Fabric: { he: 'ריפוד', en: 'Upholstery' }, Linen: { he: 'טקסטיל', en: 'Textile' }, Rug: { he: 'שטיח', en: 'Rug' },
+  Terrazzo: { he: 'ריצוף', en: 'Floor' }, OakFloor: { he: 'ריצוף', en: 'Floor' }, Tile: { he: 'ריצוף', en: 'Floor' },
+};
+export const EDITABLE_SLOTS = new Set(Object.keys(SLOT_LABEL));
+
+// Material for one object part. ov = { look?: LOOKS key, color?: '#rrggbb' }. Without a look the part keeps the current
+// shared material (incl. the chosen finish) and only its colour changes. Returned materials own nothing shared
+// except cached texture images, so dispose() never affects other objects.
+export function makeObjectMaterial(baseName, ov) {
+  const base = MATS[baseName];
+  let m;
+  if (ov.look && LOOKS[ov.look]) {
+    const L = LOOKS[ov.look];
+    m = std({ color: L.color, roughness: L.roughness ?? 0.6, metalness: L.metalness ?? 0 });
+    if (L.tex) texturize(m, L.tex, { normal: L.normal ?? 0.5, diffuse: L.diffuse ?? true });
+  } else {
+    m = base.clone();
+    for (const k of ['map', 'normalMap', 'roughnessMap']) if (m[k]) { const t = m[k].clone(); t.needsUpdate = true; m[k] = t; }
+  }
+  if (ov.color) m.color.set(ov.color);
+  m.envMap = base.envMap ?? null;
+  m.name = baseName;
+  m.userData.object = true;
+  return m;
+}
+export function disposeObjectMaterial(m) {
+  for (const k of ['map', 'normalMap', 'roughnessMap']) m[k]?.dispose();
+  m.dispose();
+}

@@ -3,9 +3,11 @@ import { Canvas } from '@react-three/fiber';
 import OPTIONS from './data/options.json';
 import { Scene, PRESETS, QUALITY, PT_MIN } from './scene/Scene.jsx';
 import { buildShell } from './lib/shell.js';
-import { buildStops, HOLD } from './lib/tour.js';
+import { buildStops, HOLD, roomName } from './lib/tour.js';
+import { objectName } from './lib/objects.js';
+import { Minimap } from './Minimap.jsx';
 import { PLAN_UP_BEARING } from './lib/plan.js';
-import { FINISHES, DEFAULT_FINISHES, LIGHT_TEMPS, lampColor } from './lib/materials.js';
+import { FINISHES, DEFAULT_FINISHES, LIGHT_TEMPS, lampColor, MATS, LOOKS, SLOT_LABEL } from './lib/materials.js';
 import { LANGS, t as tr } from './lib/i18n.js';
 
 const params = new URLSearchParams(location.search);
@@ -22,6 +24,8 @@ const ASPECTS = [['16:9', 16 / 9], ['3:2', 3 / 2], ['4:3', 4 / 3], ['1:1', 1], [
 // Persisted preferences (per browser). URL parameters win over stored values.
 const STORE = 'hk14:v2';
 const PT_LIVE = new URLSearchParams(location.search).get('pt') === '1';
+const OBJ_STORE = 'hk14:objects:v1'; // per-object looks/colours, per option: { A: { id: { mat: { look, color } } }, ... }
+const PALETTE = ['#f4f4f1', '#d9d4c9', '#8d8a82', '#2b2b2b', '#c9a47a', '#6e4b34', '#7d7f62', '#8e4632', '#3f5a6b', '#b8955c'];
 const stored = (() => { try { return JSON.parse(localStorage.getItem(STORE)) ?? {}; } catch { return {}; } })();
 const pick = (key, valid, fallback) => (valid(params.get(key)) ? params.get(key) : valid(stored[key]) ? stored[key] : fallback);
 
@@ -44,7 +48,14 @@ export default function App() {
   const [samples, setSamples] = useState(0);
   const [tab, setTab] = useState('view');
   const [panelOpen, setPanelOpen] = useState(false);
+  const [objectsAll, setObjectsAll] = useState(() => { try { return JSON.parse(localStorage.getItem(OBJ_STORE)) ?? {}; } catch { return {}; } });
+  const [tree, setTree] = useState([]);
+  const [selected, setSelected] = useState(null);
+  const [objQuery, setObjQuery] = useState('');
+  const [openRooms, setOpenRooms] = useState(() => new Set());
   const [exp, setExp] = useState({ edge: 3840, aspect: '16:9', pt: false, samples: 96, busy: false, progress: 0 });
+  const camInfo = useRef({});
+  const [mmOpen, setMmOpen] = useState(() => stored.minimap !== false);
   const tRef = useRef(0), apiRef = useRef(null), walkKeys = useRef({}), scrollerRef = useRef(null);
   const L = tr(lang);
   const reduced = useMemo(() => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false, []);
@@ -55,8 +66,28 @@ export default function App() {
   const stop = stops[Math.min(active, stops.length - 1)];
 
   useEffect(() => {
-    try { localStorage.setItem(STORE, JSON.stringify({ option: opt, time: preset, lang, q: quality, finishes, lightTemp, mode })); } catch { /* private mode */ }
-  }, [opt, preset, lang, quality, realism, finishes, lightTemp, mode]);
+    try { localStorage.setItem(STORE, JSON.stringify({ option: opt, time: preset, lang, q: quality, finishes, lightTemp, mode, minimap: mmOpen })); } catch { /* private mode */ }
+  }, [opt, preset, lang, quality, realism, finishes, lightTemp, mode, mmOpen]);
+  // ---- Object tree -------------------------------------------------------------------------------------------
+  const objects = objectsAll[opt] ?? {};
+  useEffect(() => { try { localStorage.setItem(OBJ_STORE, JSON.stringify(objectsAll)); } catch { /* private mode */ } }, [objectsAll]);
+  useEffect(() => { setSelected(null); }, [opt]);
+  const setOv = useCallback((id, mat, ov) => setObjectsAll((all) => {
+    const cur = { ...(all[opt] ?? {}) }, parts = { ...(cur[id] ?? {}) };
+    if (ov && (ov.look || ov.color)) parts[mat] = ov; else delete parts[mat];
+    if (Object.keys(parts).length) cur[id] = parts; else delete cur[id];
+    return { ...all, [opt]: cur };
+  }), [opt]);
+  const roomOf = useCallback((id) => tree.find((g) => g.objects.some((o) => o.id === id))?.room, [tree]);
+  const onPick = useCallback((id) => { setSelected(id); if (id) { setTab('objects'); setPanelOpen(true); } }, []);
+  useEffect(() => {
+    if (!selected) return;
+    const r = roomOf(selected);
+    if (r) setOpenRooms((s0) => (s0.has(r) ? s0 : new Set(s0).add(r)));
+    requestAnimationFrame(() => document.querySelector(`[data-obj="${CSS.escape(selected)}"]`)?.scrollIntoView({ block: 'nearest' }));
+  }, [selected, roomOf]);
+  const colorOf = (id, mat) => { const ov = objects[id]?.[mat]; return ov?.color ?? (ov?.look ? LOOKS[ov.look].color : `#${MATS[mat].color.getHexString()}`); };
+
   useLayoutEffect(() => { document.documentElement.lang = lang; document.documentElement.dir = LANGS[lang].dir; document.title = lang === 'en' ? 'HaKalir 14 – apartment tour' : 'הקליר 14 – סיור בדירה'; }, [lang]);
 
   // ---- Scroll -> tour time. One page per stop; the page height is measured from the layout (not innerHeight,
@@ -161,6 +192,13 @@ export default function App() {
     if (i < 0) return;
     setActive(i); setJump((j) => ({ nonce: j.nonce + 1 })); setModeRaw('walk');
   }, [stops]);
+  // Select from the tree: highlight it and fly to its room (so the camera never leaves you looking elsewhere).
+  const selectFromTree = (id) => {
+    if (selected === id) { setSelected(null); return; }
+    setSelected(id);
+    const i = stops.findIndex((x) => x.room === roomOf(id));
+    if (i >= 0 && i !== active) goTo(i);
+  };
   const onWalkRoom = useCallback((roomId) => { const i = stops.findIndex((s) => s.room === roomId); if (i >= 0) setActive(i); }, [stops]);
 
   // ---- Export ------------------------------------------------------------------------------------------------
@@ -209,7 +247,8 @@ export default function App() {
           <Suspense fallback={null}>
             <Scene S={S} stops={stops} tRef={tRef} preset={preset} realism={realism} quality={quality} mode={mode} jump={jump}
               finishes={finishes} lightTemp={lightTemp} showRef={showRef} reduced={reduced} activeIdx={active} lang={lang}
-              onActive={setActive} onSamples={setSamples} onPlanPick={onPlanPick} apiRef={apiRef} walkKeys={walkKeys} onWalkRoom={onWalkRoom} />
+              onActive={setActive} onSamples={setSamples} onPlanPick={onPlanPick} apiRef={apiRef} walkKeys={walkKeys} onWalkRoom={onWalkRoom}
+              objects={objects} selected={selected} onObjects={setTree} onPick={onPick} camInfo={camInfo} />
           </Suspense>
         </Canvas>
       </div>
@@ -256,9 +295,13 @@ export default function App() {
         ))}
       </ol>
 
+      <Minimap S={S} stops={stops} tRef={tRef} camInfo={camInfo} active={active} mode={mode} lang={lang} title={L.minimap}
+        open={mmOpen} onToggle={() => setMmOpen((v) => !v)}
+        onRoom={(room) => { const i = stops.findIndex((x) => x.room === room); if (i >= 0) goTo(i); }} />
+
       <aside id="panel" className={`panel-ui ${panelOpen ? 'open' : ''}`} aria-label={L.panel} dir={dir}>
         <div className="tabs" role="tablist">
-          {['view', 'finish', 'light', 'export', 'rooms'].map((k) => (
+          {['view', 'finish', 'objects', 'light', 'export', 'rooms'].map((k) => (
             <button key={k} role="tab" aria-selected={tab === k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>
               {L[`tab${k === 'finish' ? 'Finish' : k[0].toUpperCase() + k.slice(1)}`]}
             </button>
@@ -306,6 +349,68 @@ export default function App() {
               </fieldset>
             ))}
             <button className="ghost" onClick={() => setFinishes({ ...DEFAULT_FINISHES })}>{L.reset}</button>
+          </section>
+        )}
+
+        {tab === 'objects' && (
+          <section className="pane objects">
+            <p className="note">{L.objectsNote}</p>
+            <input type="search" className="obj-search" placeholder={L.objSearch} value={objQuery} onChange={(e) => setObjQuery(e.target.value)} aria-label={L.objSearch} />
+            <div className="tree" role="tree" aria-label={L.tabObjects}>
+              {tree.map((g) => {
+                const q = objQuery.trim().toLowerCase();
+                const rTitle = g.room === 'other' ? L.objOther : roomName(g.room, lang);
+                const items = g.objects.filter((o) => !q || objectName(o.id, lang).toLowerCase().includes(q) || rTitle.toLowerCase().includes(q) || o.id.toLowerCase().includes(q));
+                if (!items.length) return null;
+                const edited = items.filter((o) => objects[o.id]).length;
+                return (
+                  <details key={g.room} open={!!q || openRooms.has(g.room)}
+                    onToggle={(e) => { const op = e.currentTarget.open; setOpenRooms((s0) => { if (op === s0.has(g.room)) return s0; const n = new Set(s0); op ? n.add(g.room) : n.delete(g.room); return n; }); }}>
+                    <summary role="treeitem" aria-expanded={!!q || openRooms.has(g.room)}>
+                      <span>{rTitle}</span><small>{items.length}{edited ? ` · ${L.objEdited(edited)}` : ''}</small>
+                    </summary>
+                    <ul role="group">
+                      {items.map((o) => (
+                        <li key={o.id} role="treeitem" aria-selected={selected === o.id} data-obj={o.id}>
+                          <button className={`obj ${selected === o.id ? 'on' : ''}`} onClick={() => selectFromTree(o.id)} aria-expanded={selected === o.id}>
+                            <span>{objectName(o.id, lang)}</span>
+                            <span className="chips" aria-hidden="true">{o.slots.map((m) => <i key={m} style={{ background: colorOf(o.id, m) }} />)}</span>
+                            {objects[o.id] && <em title={L.objEditedOne}>●</em>}
+                          </button>
+                          {selected === o.id && (
+                            <div className="obj-edit">
+                              {o.slots.map((m) => {
+                                const ov = objects[o.id]?.[m] ?? {};
+                                return (
+                                  <fieldset key={m}>
+                                    <legend>{SLOT_LABEL[m]?.[lang] ?? m}</legend>
+                                    <label className="row"><span>{L.objLook}</span>
+                                      <select value={ov.look ?? ''} onChange={(e) => setOv(o.id, m, { look: e.target.value || undefined, color: ov.look === e.target.value ? ov.color : undefined })}>
+                                        <option value="">{L.objCurrent}</option>
+                                        {Object.entries(LOOKS).map(([k, l]) => <option key={k} value={k}>{l.label[lang]}</option>)}
+                                      </select>
+                                    </label>
+                                    <div className="row"><span>{L.objColor}</span>
+                                      <div className="palette">
+                                        {PALETTE.map((c) => <button key={c} className={ov.color === c ? 'on' : ''} style={{ background: c }} aria-label={c} aria-pressed={ov.color === c} onClick={() => setOv(o.id, m, { ...ov, color: c })} />)}
+                                        <input type="color" value={colorOf(o.id, m)} onChange={(e) => setOv(o.id, m, { ...ov, color: e.target.value })} aria-label={L.objColor} />
+                                      </div>
+                                    </div>
+                                    {(ov.look || ov.color) && <button className="ghost small" onClick={() => setOv(o.id, m, null)}>{L.objResetPart}</button>}
+                                  </fieldset>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                );
+              })}
+            </div>
+            <p className="hint-line">{L.objHint}</p>
+            {Object.keys(objects).length > 0 && <button className="ghost" onClick={() => setObjectsAll((all) => ({ ...all, [opt]: {} }))}>{L.objResetAll}</button>}
           </section>
         )}
 

@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useFrame, useThree } from '@react-three/fiber';
 import { useGLTF, Html } from '@react-three/drei';
 import { HDRLoader } from 'three/addons/loaders/HDRLoader.js';
@@ -11,7 +11,8 @@ import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
 import { GenerateMeshBVHWorker } from 'three-mesh-bvh/worker';
-import { MATS, PT_READ, FINISHES, applyFinish, lampColor as lampColorOf, setMaxAnisotropy } from '../lib/materials.js';
+import { MATS, PT_READ, FINISHES, LOOKS, applyFinish, lampColor as lampColorOf, setMaxAnisotropy, makeObjectMaterial, disposeObjectMaterial } from '../lib/materials.js';
+import { buildObjectTree } from '../lib/objects.js';
 import { buildShell } from '../lib/shell.js';
 import { buildFurniture } from '../lib/furniture.js';
 import { buildSite } from '../lib/site.js';
@@ -40,13 +41,15 @@ const METALS = [MATS.Steel, MATS.Bronze];
 export const PT_MIN = 48;
 const PT_TILES = 8;
 const PORTAL_GAIN = Number(new URLSearchParams(location.search).get('pg') ?? 2.2); // calibrated against the old area lights
+const _dir = new THREE.Vector3();
 const tmpObj = new THREE.PerspectiveCamera(); // camera-type helper: lookAt() aims -Z like the real camera
 
-function Merged({ list, cast = true, receive = true, name }) {
+// mats: per-object materials by bucket key ('<object>|<material>'), see the object tree.
+function Merged({ list, cast = true, receive = true, name, mats }) {
   return (
     <group name={name}>
-      {list.map(({ mat, geometry }, i) => (
-        <mesh key={i} geometry={geometry} material={MATS[mat]} castShadow={cast && mat !== 'Glass'} receiveShadow={receive} name={`${name}_${mat}`} />
+      {list.map(({ mat, key, geometry }) => (
+        <mesh key={key ?? mat} geometry={geometry} material={mats?.[key] ?? MATS[mat]} castShadow={cast && mat !== 'Glass'} receiveShadow={receive} name={`${name}_${key ?? mat}`} />
       ))}
     </group>
   );
@@ -81,13 +84,13 @@ function RefOverlay({ S }) {
 const disposeList = (list) => list.forEach(({ geometry }) => geometry.dispose());
 
 export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, finishes, lightTemp, showRef, reduced, activeIdx, lang,
-  onActive, onSamples, onPlanPick, apiRef, walkKeys, onWalkRoom }) {
+  onActive, onSamples, onPlanPick, apiRef, walkKeys, onWalkRoom, objects, selected, onObjects, onPick, camInfo }) {
   const { gl, scene, camera, size, setDpr, viewport } = useThree();
   const P = PRESETS[preset];
   const Q = QUALITY[quality] ?? QUALITY.high;
 
   // ---- Geometry (disposed when the option changes / on unmount) ----------------------------------------
-  const shell = useMemo(() => buildShell(S), [S]);
+  const shell = useMemo(() => buildShell(S, { raw: true }), [S]);
   const furn = useMemo(() => buildFurniture(S), [S]);
   const doorGeoms = useMemo(() => shell.doors.map((d) => {
     const [a, b, c, e] = d.rect;
@@ -95,8 +98,8 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
     g.translate(((a + c) / 2) * CM, FLOOR_Y + 1.03, ((b + e) / 2) * CM);
     return { ...d, g };
   }), [shell]);
-  useEffect(() => () => { disposeList(shell.main); disposeList(shell.ceilings); disposeList(shell.glass); doorGeoms.forEach((d) => d.g.dispose()); }, [shell, doorGeoms]);
-  useEffect(() => () => { disposeList(furn.merged); disposeList(furn.glass); }, [furn]);
+  useEffect(() => () => { shell.mainBatch.dispose(); disposeList(shell.ceilings); disposeList(shell.glass); doorGeoms.forEach((d) => d.g.dispose()); }, [shell, doorGeoms]);
+  useEffect(() => () => { furn.batch.dispose(); disposeList(furn.glass); }, [furn]);
   const site = useMemo(() => buildSite(), []);
   useEffect(() => () => Object.values(site).forEach(disposeList), [site]);
   const walkMap = useMemo(() => buildWalkMap(S, shell.colliders), [S, shell]);
@@ -108,10 +111,9 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
   useEffect(() => { setMaxAnisotropy(Math.min(16, gl.capabilities.getMaxAnisotropy())); }, [gl]);
 
   // ---- Finishes and lamp colour ------------------------------------------------------------------------
-  useEffect(() => {
-    for (const slot of Object.keys(FINISHES)) applyFinish(slot, finishes[slot]);
-    st.current.ptMat = true; st.current.force = 60; // path tracer: refresh materials only, no BVH rebuild
-  }, [finishes]);
+  // Applied during render (not in an effect) so per-object materials cloned below start from the current finish.
+  useMemo(() => { for (const slot of Object.keys(FINISHES)) applyFinish(slot, finishes[slot]); }, [finishes]);
+  useEffect(() => { st.current.ptMat = true; st.current.force = 60; }, [finishes]); // path tracer: refresh materials only
   const lampColor = useMemo(() => lampColorOf(lightTemp), [lightTemp]);
   useEffect(() => { MATS.Lamp.emissive.copy(lampColor); st.current.ptMat = true; st.current.force = 60; }, [lampColor]);
 
@@ -252,6 +254,29 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
     const id = requestAnimationFrame(() => { (gl.compileAsync ? gl.compileAsync(scene, camera) : Promise.resolve(gl.compile(scene, camera))).catch(() => {}); });
     return () => cancelAnimationFrame(id);
   }, [envReady, S, preset, gl, scene, camera]);
+  // Texture warm-up: a texture reaches the GPU on its first draw, and a large one (with mipmaps) stalls that frame by
+  // up to ~300 ms (measured on flights that first reveal another room's floor). Upload every loaded texture in advance,
+  // one per animation frame, once loading has finished.
+  useEffect(() => {
+    let raf = 0, alive = true;
+    const pending = new Set();
+    const collect = () => scene.traverse((o) => {
+      const ms = o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : [];
+      for (const m of ms) for (const k of ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap']) {
+        const t = m[k];
+        if (t && !t.userData.warm && t.image && (t.image.width || t.image.data)) pending.add(t);
+      }
+    });
+    const step = () => {
+      if (!alive) return;
+      if ((window.__pendingLoads ?? 0) > 0) { raf = requestAnimationFrame(step); return; }
+      if (!pending.size) collect();
+      const t = pending.values().next().value;
+      if (t) { pending.delete(t); t.userData.warm = true; gl.initTexture(t); raf = requestAnimationFrame(step); }
+    };
+    raf = requestAnimationFrame(step);
+    return () => { alive = false; cancelAnimationFrame(raf); };
+  }, [envReady, S, finishes, objects, gl, scene]);
 
   // ---- Frame state ----------------------------------------------------------------------------------------
   const st = useRef({ cur: tRef.current, vel: 0, exp: 1, last: new THREE.Vector3(), lastQ: new THREE.Quaternion(), still: 0, ptKey: '', active: -1, samples: -1,
@@ -263,6 +288,74 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
 
   useEffect(() => { st.current.ptKey = ''; st.current.force = 60; }, [S, preset, envReady, showRef, quality]);
   useEffect(() => { st.current.force = 60; }, [mode, realism, activeIdx, lang]);
+  // ---- Object tree: per-object materials, selection, picking -------------------------------------------
+  // objects = { '<object id>': { '<spec material>': { look?, color? } } }. A part with an override gets its own
+  // material and its own merged bucket; everything else stays in the shared per-material buckets.
+  const objStore = useRef(new Map()), retired = useRef([]), objMatsRef = useRef({});
+  const objMats = useMemo(() => {
+    const store = objStore.current, next = {}, live = new Set(), finSig = JSON.stringify(finishes);
+    for (const [tag, parts] of Object.entries(objects ?? {})) for (const [mat, ov] of Object.entries(parts ?? {})) {
+      if (!ov || (!ov.look && !ov.color) || !MATS[mat]) continue;
+      const key = `${tag}|${mat}`, sig = ov.look ? `look:${ov.look}` : `fin:${finSig}`;
+      live.add(key);
+      let e = store.get(key);
+      if (!e || e.sig !== sig) { if (e) retired.current.push(e.m); e = { sig, m: makeObjectMaterial(mat, ov) }; store.set(key, e); }
+      else e.m.color.set(ov.color ?? (ov.look ? LOOKS[ov.look].color : MATS[mat].color));
+      next[key] = e.m;
+    }
+    for (const [key, e] of store) if (!live.has(key)) { retired.current.push(e.m); store.delete(key); }
+    objMatsRef.current = next;
+    return next;
+  }, [objects, finishes]);
+  useEffect(() => { retired.current.splice(0).forEach(disposeObjectMaterial); st.current.ptMat = true; st.current.force = 60; }, [objMats, objects]);
+  useEffect(() => () => { objStore.current.forEach((e) => disposeObjectMaterial(e.m)); objStore.current.clear(); }, []);
+  const objKeys = Object.keys(objMats).sort().join(',');
+  const keyOf = (mat, tag) => (objMatsRef.current[`${tag}|${mat}`] ? `${tag}|${mat}` : mat);
+  const shellMain = useMemo(() => shell.mainBatch.merged(keyOf, true), [shell, objKeys]); // eslint-disable-line react-hooks/exhaustive-deps
+  const furnMerged = useMemo(() => furn.batch.merged(keyOf, true), [furn, objKeys]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => () => disposeList(shellMain), [shellMain]);
+  useEffect(() => () => disposeList(furnMerged), [furnMerged]);
+  useEffect(() => { st.current.ptKey = ''; st.current.force = 60; }, [shellMain, furnMerged]); // geometry changed: rebuild PT BVH
+
+  const batchOf = useCallback((id) => (id?.startsWith('floor:') ? shell.mainBatch : furn.batch), [shell, furn]);
+  useEffect(() => {
+    const slots = { ...shell.mainBatch.slots(), ...furn.batch.slots() };
+    const box = new THREE.Box3(), c = new THREE.Vector3();
+    onObjects?.(buildObjectTree(S, slots, (id) => { batchOf(id).bounds(id, box).getCenter(c); return [c.x / CM, c.z / CM]; }));
+  }, [S, shell, furn, batchOf, onObjects]);
+  const selBox = useMemo(() => {
+    if (!selected) return null;
+    const b = batchOf(selected).bounds(selected);
+    if (b.isEmpty()) return null;
+    const h = new THREE.Box3Helper(b.expandByScalar(0.03), 0xc9772f);
+    h.material.depthTest = false; h.material.transparent = true; h.renderOrder = 20; h.name = 'Selection';
+    return h;
+  }, [selected, batchOf]);
+  useEffect(() => { st.current.force = 60; return () => { selBox?.geometry.dispose(); selBox?.material.dispose(); }; }, [selBox]);
+  // Click (not drag) on the 3D view selects the object under the pointer.
+  useEffect(() => {
+    const ray = new THREE.Raycaster(), ndc = new THREE.Vector2();
+    let down = null;
+    const onScene = (t) => t === gl.domElement || !!t.closest?.('.scroller');
+    const pd = (e) => { down = onScene(e.target) ? { x: e.clientX, y: e.clientY, t: performance.now() } : null; };
+    const pu = (e) => {
+      const d = down; down = null;
+      if (!d || !onScene(e.target) || Math.hypot(e.clientX - d.x, e.clientY - d.y) > 6 || performance.now() - d.t > 600) return;
+      const r = gl.domElement.getBoundingClientRect();
+      ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+      ray.setFromCamera(ndc, camera);
+      const groups = ['Furniture', 'Shell', 'Ceilings', 'HostUpper'].map((n) => scene.getObjectByName(n)).filter((g) => g && g.visible && g.parent?.visible !== false);
+      const hit = ray.intersectObjects(groups, true).find((h) => h.object.visible && h.object.parent?.visible !== false);
+      if (!hit) return;
+      const grp = hit.object.parent?.name, oid = hit.object.geometry.attributes.oid?.getX(hit.face.a) ?? -1;
+      const batch = grp === 'Furniture' ? furn.batch : grp === 'Shell' ? shell.mainBatch : null;
+      onPick?.(batch && oid >= 0 ? batch.tags[oid] : null);
+    };
+    window.addEventListener('pointerdown', pd);
+    window.addEventListener('pointerup', pu);
+    return () => { window.removeEventListener('pointerdown', pd); window.removeEventListener('pointerup', pu); };
+  }, [gl, camera, scene, furn, shell, onPick]);
+
   useEffect(() => { window.__debug = { MATS, scene, pt, gl, composer, camera, st, resetPT: () => { st.current.ptKey = ''; } }; window.__cam = camera; }, [scene, pt, gl, composer, camera]);
 
   // ---- Mode switching: start a blend from the current camera pose and initialise the new controller.
@@ -353,6 +446,7 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
           composer.setPixelRatio(1); composer.setSize(width, height);
           const ao = composer.__ao.enabled; composer.__ao.enabled = true;
           if (ceilRef.current) ceilRef.current.visible = camera.position.y < FLOOR_Y + 2.6;
+          const sel = scene.getObjectByName('Selection'); if (sel) sel.visible = false;
           let blob;
           if (pathTraced) {
             const pv = portalRef.current.visible, glazing = scene.getObjectByName('Glazing');
@@ -402,6 +496,7 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
           camera.aspect = prev.aspect; camera.updateProjectionMatrix();
           composer.setPixelRatio(prev.dpr); composer.setSize(prev.w, prev.h); composer.__ao.setSize(prev.w, prev.h);
           pt.renderScale = prev.scale; pt.tiles.copy(prev.tiles); pt.fadeDuration = prev.fade; pt.minSamples = prev.min;
+          const sel2 = scene.getObjectByName('Selection'); if (sel2) sel2.visible = true;
           s.ptKey = ''; s.busy = false;
         }
       },
@@ -509,6 +604,11 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
     gl.toneMappingExposure = s.exp;
     scene.environmentIntensity = P.env * (1 - inside * 0.82);
     for (const m of METALS) m.envMapIntensity = P.env * (1 - inside * 0.45);
+    for (const m of Object.values(objMatsRef.current)) {
+      const metal = m.metalness > 0.5, want = metal ? scene.environment : null;
+      if (m.envMap !== want) { m.envMap = want; if (want) m.envMapRotation.copy(scene.environmentRotation); m.needsUpdate = true; }
+      if (metal) m.envMapIntensity = P.env * (1 - inside * 0.45);
+    }
     const pI = P.portal * THREE.MathUtils.smoothstep(inside, 0, 0.4);
     if (portalRef.current) for (const l of portalRef.current.children) if (l.isLight) l.intensity = pI * l.userData.area * PORTAL_GAIN;
 
@@ -522,7 +622,12 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
       if (cam.right !== ext) { cam.left = cam.bottom = -ext; cam.right = cam.top = ext; cam.updateProjectionMatrix(); }
     }
 
-    // 6. Stillness detection
+    // 6. Stillness detection (+ camera pose for the mini-map, in plan cm)
+    if (camInfo) {
+      camera.getWorldDirection(_dir);
+      const c = camInfo.current; c.x = camera.position.x / CM; c.y = camera.position.z / CM; c.h = camera.position.y - FLOOR_Y;
+      c.yaw = Math.atan2(_dir.z, _dir.x); c.fov = camera.fov * camera.aspect;
+    }
     const moved = camera.position.distanceToSquared(s.last) > 1e-9 || 1 - Math.abs(camera.quaternion.dot(s.lastQ)) > 1e-9;
     s.last.copy(camera.position); s.lastQ.copy(camera.quaternion);
     s.still = moved ? 0 : s.still + dt;
@@ -607,7 +712,7 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
         ))}
       </group>
       <group name="Apartment">
-        <Merged list={shell.main} name="Shell" />
+        <Merged list={shellMain} name="Shell" mats={objMats} />
         <group ref={ceilRef}><Merged list={shell.ceilings} name="Ceilings" /></group>
         <Merged list={shell.glass} name="Glazing" cast={false} />
         <group name="Doors">
@@ -615,7 +720,8 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
             <mesh key={d.name} castShadow receiveShadow material={d.entry ? MATS.Oak : MATS.White} geometry={d.g} name={`Door_${d.name}`} />
           ))}
         </group>
-        <Merged list={furn.merged} name="Furniture" />
+        <Merged list={furnMerged} name="Furniture" mats={objMats} />
+        {selBox && <primitive object={selBox} />}
         <Merged list={furn.glass} name="FurnitureGlass" cast={false} />
         {furn.plants.map((p, i) => <Plant key={p.name} {...p} idx={i} />)}
       </group>
