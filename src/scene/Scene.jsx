@@ -9,7 +9,8 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
-import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
+import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
+import { GenerateMeshBVHWorker } from 'three-mesh-bvh/worker';
 import { MATS, PT_READ, FINISHES, applyFinish, lampColor as lampColorOf, setMaxAnisotropy } from '../lib/materials.js';
 import { buildShell } from '../lib/shell.js';
 import { buildFurniture } from '../lib/furniture.js';
@@ -18,7 +19,6 @@ import { sampleCamera, buildWalkMap, walkValid, walkSpawn, roomName } from '../l
 import { sunPosition } from '../lib/sun.js';
 import { azimuthToWorld, CM, FLOOR_Y, WALL_H, norm } from '../lib/plan.js';
 
-RectAreaLightUniformsLib.init();
 
 export const PRESETS = {
   morning: { doy: 110, hour: 9 + 40 / 60, hdri: 'kloofendal_43d_clear_puresky', env: 1.0, sun: 4.2, lights: false, exposure: 1.0, interiorGain: 2.2, portal: 4, portalColor: '#dfe9f5' },
@@ -34,6 +34,12 @@ export const QUALITY = {
 const EYE_WALK = 160; // cm, standing eye height
 const BLEND_S = 0.8; // seconds to blend the camera between navigation modes
 const METALS = [MATS.Steel, MATS.Bronze];
+// Live path tracing (opt-in): measured on an M3 Pro, one sample of this scene at 1323x826 costs ~0.6 s of GPU time,
+// so the image is only shown once PT_MIN samples have been accumulated (it is never shown grainy), and every sample is
+// split into PT_TILES x PT_TILES tiles (~10 ms each) so a frame never stalls.
+export const PT_MIN = 48;
+const PT_TILES = 8;
+const PORTAL_GAIN = Number(new URLSearchParams(location.search).get('pg') ?? 2.2); // calibrated against the old area lights
 const tmpObj = new THREE.PerspectiveCamera(); // camera-type helper: lookAt() aims -Z like the real camera
 
 function Merged({ list, cast = true, receive = true, name }) {
@@ -104,10 +110,10 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
   // ---- Finishes and lamp colour ------------------------------------------------------------------------
   useEffect(() => {
     for (const slot of Object.keys(FINISHES)) applyFinish(slot, finishes[slot]);
-    st.current.ptKey = '';
+    st.current.ptMat = true; st.current.force = 60; // path tracer: refresh materials only, no BVH rebuild
   }, [finishes]);
   const lampColor = useMemo(() => lampColorOf(lightTemp), [lightTemp]);
-  useEffect(() => { MATS.Lamp.emissive.copy(lampColor); st.current.ptKey = ''; }, [lampColor]);
+  useEffect(() => { MATS.Lamp.emissive.copy(lampColor); st.current.ptMat = true; st.current.force = 60; }, [lampColor]);
 
   // ---- Sun + sky ----------------------------------------------------------------------------------------
   const sun = useMemo(() => sunPosition(2026, P.doy, P.hour), [P]);
@@ -157,9 +163,20 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
   const pt = useMemo(() => {
     const p = new WebGLPathTracer(gl);
     p.bounces = 5; p.transmissiveBounces = 6; p.filterGlossyFactor = 0.5;
-    p.minSamples = 3; p.fadeDuration = 900; p.renderDelay = 0; p.renderScale = 0.8;
-    p.dynamicLowRes = false; p.tiles.set(1, 1);
-    p.rasterizeSceneCallback = () => { p.__composer ? p.__composer.render() : gl.render(scene, camera); };
+    // Never show a grainy partial image: the raster view stays on screen until PT_MIN samples are accumulated, then
+    // the denoised result fades in. Tiles split each sample into small GPU jobs so a frame never blocks scrolling.
+    p.minSamples = PT_MIN; p.fadeDuration = 1000; p.renderDelay = 0; p.renderScale = 0.75 / gl.getPixelRatio();
+    p.dynamicLowRes = false; p.tiles.set(PT_TILES, PT_TILES);
+    // BVH built in a worker (three-mesh-bvh), so starting the path tracer does not freeze the page (~0.5 s before).
+    try { p.setBVHWorker(new GenerateMeshBVHWorker()); p.__worker = true; } catch { p.__worker = false; }
+    // While samples accumulate (hidden) the camera is still and the raster view on the canvas is unchanged: draw it
+    // only when asked (__needRaster) and give the frame budget to path-tracing tiles. Untouched, the canvas keeps
+    // showing its last image.
+    p.rasterizeSceneCallback = () => {
+      if (!p.__needRaster) return;
+      p.__needRaster = false;
+      p.__composer ? p.__composer.render() : gl.render(scene, camera);
+    };
     // Edge-aware denoise on the accumulated image (three-gpu-pathtracer's DenoiseMaterial).
     const dq = new FullScreenQuad(new DenoiseMaterial({ map: null, blending: THREE.NoBlending, premultipliedAlpha: gl.getContextAttributes().premultipliedAlpha }));
     p.renderToCanvasCallback = (target, renderer, quad) => {
@@ -172,11 +189,14 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
     p.__dq = dq;
     return p;
   }, [gl, scene, camera]);
-  useEffect(() => () => { pt.dispose(); pt.__dq.material.dispose(); pt.__dq.dispose(); }, [pt]);
+  useEffect(() => () => { pt.dispose(); pt.__dq.material.dispose(); pt.__dq.dispose(); pt._generator?.bvhWorker?.dispose?.(); }, [pt]);
 
-  // ---- Raster-only window "light portals": soft area lights in every window opening, standing in for the sky
-  // light that raster cannot bounce. Always mounted (intensity animated) so the light count never changes and
-  // shaders never recompile mid-flight. Excluded from the path tracer, which computes the real daylight.
+  // ---- Raster-only window "light portals": a soft, wide spotlight in every window opening, aimed into the room,
+  // standing in for the sky light that raster cannot bounce. (They were rectAreaLights: 7 of them cost 10.7 ms of a
+  // 14.8 ms frame at 2x pixel density; a spot with a full penumbra gives nearly the same pool of window light for a
+  // fraction of that.) On-axis intensity = luminance x window area, like a Lambertian emitter. Always mounted
+  // (intensity animated) so the light count never changes and shaders never recompile mid-flight. Excluded from
+  // the path tracer, which computes the real daylight.
   const portals = useMemo(() => S.windows.map(([name, x1, y1, x2, y2, sill, head]) => {
     const [a, b, c, d] = norm([x1, y1, x2, y2]);
     const alongX = c - a >= d - b;
@@ -184,23 +204,27 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
     const cx = (a + c) / 2, cy = (b + d) / 2;
     let nx = 0, ny = 0;
     if (alongX) ny = inRoom(cx, d + 40) ? 1 : -1; else nx = inRoom(c + 40, cy) ? 1 : -1;
-    const fx = alongX ? cx : nx > 0 ? c + 1 : a - 1, fy = alongX ? (ny > 0 ? d + 1 : b - 1) : cy;
+    // Source sits 50 cm outside the glazing: keeps the glass out of its hot spot and spreads the pool evenly.
+    const fx = alongX ? cx : nx > 0 ? a - 50 : c + 50, fy = alongX ? (ny > 0 ? b - 50 : d + 50) : cy;
     return { name, w: (alongX ? c - a : d - b) * CM, h: (head - sill) * CM, pos: [fx * CM, FLOOR_Y + ((sill + head) / 2) * CM, fy * CM], look: [(fx + nx * 100) * CM, FLOOR_Y + ((sill + head) / 2) * CM - 0.4, (fy + ny * 100) * CM] };
   }), [S]);
-  useEffect(() => { portalRef.current?.children.forEach((l, i) => l.lookAt(...portals[i].look)); }, [portals]);
+  const portalTargets = useMemo(() => portals.map((p) => { const o = new THREE.Object3D(); o.position.set(...p.look); return o; }), [portals]);
 
   // ---- Raster pipeline: scene -> GTAO (ground-truth ambient occlusion) -> output (tone mapping + sRGB) ------
   const composer = useMemo(() => {
-    const c = new EffectComposer(gl, new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4 }));
+    // No MSAA: on 16-bit targets it cost ~7-11 ms/frame at 2x pixel density; SMAA at the end does the edges for ~1-2 ms.
+    const c = new EffectComposer(gl, new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 0 }));
     c.addPass(new RenderPass(scene, camera));
     const ao = new GTAOPass(scene, camera, 1, 1);
     ao.output = GTAOPass.OUTPUT.Default;
     ao.blendIntensity = 1;
-    ao.updateGtaoMaterial({ radius: 0.45, distanceExponent: 1.5, thickness: 1.2, scale: 1, samples: 12 });
-    ao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 6, rings: 2, samples: 12 });
+    ao.updateGtaoMaterial({ radius: 0.45, distanceExponent: 1.5, thickness: 1.2, scale: 1, samples: 8 });
+    ao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 6, rings: 2, samples: 8 });
     c.addPass(ao);
     c.addPass(new OutputPass());
-    c.__ao = ao;
+    const smaa = new SMAAPass(); // after OutputPass: SMAA works on display-referred colour
+    c.addPass(smaa);
+    c.__ao = ao; c.__smaa = smaa;
     return c;
   }, [gl, scene, camera]);
   useEffect(() => { composer.__ao.enabled = Q.ao; }, [composer, Q]);
@@ -208,6 +232,9 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
     const dpr = gl.getPixelRatio();
     composer.setPixelRatio(dpr);
     composer.setSize(size.width, size.height);
+    // AO is low-frequency: compute it at CSS-pixel resolution whatever the pixel density (quarter of the work at 2x).
+    composer.__ao.setSize(size.width, size.height);
+    st.current.force = 60;
   }, [composer, size, gl, viewport.dpr]);
   useEffect(() => { pt.__composer = composer; return () => { composer.__ao.dispose?.(); composer.dispose(); }; }, [composer, pt]);
 
@@ -234,7 +261,8 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
   const eye = useMemo(() => new THREE.Vector3(), []), tgt = useMemo(() => new THREE.Vector3(), []);
   const lightsOn = P.lights;
 
-  useEffect(() => { st.current.ptKey = ''; }, [S, preset, envReady, showRef, size.width, size.height, quality]);
+  useEffect(() => { st.current.ptKey = ''; st.current.force = 60; }, [S, preset, envReady, showRef, quality]);
+  useEffect(() => { st.current.force = 60; }, [mode, realism, activeIdx, lang]);
   useEffect(() => { window.__debug = { MATS, scene, pt, gl, composer, camera, st, resetPT: () => { st.current.ptKey = ''; } }; window.__cam = camera; }, [scene, pt, gl, composer, camera]);
 
   // ---- Mode switching: start a blend from the current camera pose and initialise the new controller.
@@ -333,15 +361,32 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
             PT_READ.on = true; pt.setScene(scene, camera); PT_READ.on = false;
             portalRef.current.visible = pv; if (glazing) glazing.visible = true;
             pt.renderScale = 1; pt.fadeDuration = 0; pt.minSamples = 0;
-            const tiles = width * height > 4e6 ? 3 : width * height > 2e6 ? 2 : 1;
+            // Small GPU submissions: a whole-frame sample (~0.5 s at 1280×720 on an M3 Pro) trips the GPU watchdog
+            // and the browser drops the WebGL context (measured: black PNG). ~0.12 MP per tile keeps each well short.
+            const tiles = Math.min(12, Math.max(2, Math.ceil(Math.sqrt(width * height / 1.2e5))));
             pt.tiles.set(tiles, tiles); pt.reset();
-            const target = samples;
-            while (pt.samples < target) {
-              pt.renderSample();
-              onProgress?.(Math.min(1, pt.samples / target));
-              await new Promise((r) => setTimeout(r, 0)); // keep the page responsive; one tile per task
-            }
-            pt.renderSample(); // final draw to canvas (denoised)
+            const target = samples, ctx = gl.getContext();
+            let lost = false; const onLost = () => { lost = true; };
+            gl.domElement.addEventListener('webglcontextlost', onLost);
+            // Wait until the GPU has finished each tile before queueing the next: queueing ahead (setTimeout(0)) piles
+            // up minutes of GPU work and the watchdog drops the context (measured at 128 samples).
+            const gpuDone = async () => {
+              const f = ctx.fenceSync?.(ctx.SYNC_GPU_COMMANDS_COMPLETE, 0);
+              if (!f) { await new Promise((r) => requestAnimationFrame(r)); return; }
+              ctx.flush();
+              while (!lost && ctx.clientWaitSync(f, 0, 0) === ctx.TIMEOUT_EXPIRED) await new Promise((r) => setTimeout(r, 2));
+              ctx.deleteSync(f);
+            };
+            try {
+              while (pt.samples < target) {
+                pt.renderSample();
+                await gpuDone();
+                if (lost || ctx.isContextLost()) throw new Error('WebGL context lost during path tracing');
+                onProgress?.(Math.min(1, pt.samples / target));
+              }
+              pt.renderSample(); // final draw to canvas (denoised)
+              if (lost || ctx.isContextLost()) throw new Error('WebGL context lost during path tracing');
+            } finally { gl.domElement.removeEventListener('webglcontextlost', onLost); }
             blob = await new Promise((r) => gl.domElement.toBlob(r, 'image/png'));
             scene.environmentIntensity = envRaster;
           } else {
@@ -355,7 +400,7 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
         } finally {
           gl.setPixelRatio(prev.dpr); gl.setSize(prev.w, prev.h, false);
           camera.aspect = prev.aspect; camera.updateProjectionMatrix();
-          composer.setPixelRatio(prev.dpr); composer.setSize(prev.w, prev.h);
+          composer.setPixelRatio(prev.dpr); composer.setSize(prev.w, prev.h); composer.__ao.setSize(prev.w, prev.h);
           pt.renderScale = prev.scale; pt.tiles.copy(prev.tiles); pt.fadeDuration = prev.fade; pt.minSamples = prev.min;
           s.ptKey = ''; s.busy = false;
         }
@@ -378,10 +423,11 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
       let rem = dt;
       while (rem > 1e-6) {
         const h = Math.min(rem, 1 / 240);
-        const acc = w * w * (tRef.current - s.cur) - 2 * w * s.vel;
+        const acc = w * w * ((window.__pinT ?? tRef.current) - s.cur) - 2 * w * s.vel; // __pinT: test hook
         s.vel += acc * h; s.cur += s.vel * h; rem -= h;
       }
-      if (Math.abs(tRef.current - s.cur) < 1e-3 && Math.abs(s.vel) < 4e-3) { s.cur = tRef.current; s.vel = 0; }
+      const goalT = window.__pinT ?? tRef.current;
+      if (Math.abs(goalT - s.cur) < 1e-3 && Math.abs(s.vel) < 4e-3) { s.cur = goalT; s.vel = 0; }
       const r = sampleCamera(stops, s.cur, eye, tgt, { reduced });
       fov = r.fov; active = r.active; ev = r.ev;
     } else if (mode === 'walk') {
@@ -454,14 +500,17 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
     const inside = THREE.MathUtils.clamp((FLOOR_Y + 4.5 - ey) / 2.5, 0, 1);
     const evc = Math.min(ev, 2.2);
     const targetExp = P.exposure * (1 + inside * P.interiorGain * 0.7) * (1 + inside * (evc - 1) * 0.6);
-    const willPT = realism && quality === 'high' && !showRef && s.still >= 0.6;
-    const goal = willPT ? targetExp : targetExp * (1 - inside * 0.55) / (1 + inside * 0.24 * (evc - 1));
+    // Path tracing only indoors, standing still, when switched on; and its brighter exposure only once its image
+    // is actually on screen (otherwise the raster view would brighten for nothing while samples accumulate).
+    const willPT = realism && quality === 'high' && !showRef && showCeil && s.still >= 0.6 && s.ptState !== 'error';
+    const ptShown = willPT && s.ptState === 'ready' && pt.samples >= PT_MIN;
+    const goal = ptShown ? targetExp : targetExp * (1 - inside * 0.55) / (1 + inside * 0.24 * (evc - 1));
     s.exp += (goal - s.exp) * (1 - Math.exp(-dt * 3));
     gl.toneMappingExposure = s.exp;
     scene.environmentIntensity = P.env * (1 - inside * 0.82);
     for (const m of METALS) m.envMapIntensity = P.env * (1 - inside * 0.45);
     const pI = P.portal * THREE.MathUtils.smoothstep(inside, 0, 0.4);
-    if (portalRef.current) for (const l of portalRef.current.children) l.intensity = pI;
+    if (portalRef.current) for (const l of portalRef.current.children) if (l.isLight) l.intensity = pI * l.userData.area * PORTAL_GAIN;
 
     // 5. Sun shadow frustum: tight around the apartment indoors, wide outdoors.
     const L = sunRef.current;
@@ -473,55 +522,67 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
       if (cam.right !== ext) { cam.left = cam.bottom = -ext; cam.right = cam.top = ext; cam.updateProjectionMatrix(); }
     }
 
-    // 6. Stillness detection -> path tracing
+    // 6. Stillness detection
     const moved = camera.position.distanceToSquared(s.last) > 1e-9 || 1 - Math.abs(camera.quaternion.dot(s.lastQ)) > 1e-9;
     s.last.copy(camera.position); s.lastQ.copy(camera.quaternion);
     s.still = moved ? 0 : s.still + dt;
     if (moved) s.camDirty = true;
-
-    // 7. Adaptive resolution while moving: hold ~60 fps by trading pixel density, never below 1x.
-    if (moved) {
-      s.ft.push(dtRaw);
-      if (s.ft.length >= 45) {
-        const avg = s.ft.reduce((x, y) => x + y, 0) / s.ft.length; s.ft.length = 0;
-        const max = Math.min(Q.dprMax, window.devicePixelRatio || 1);
-        let d = s.dpr;
-        if (avg > 1 / 45 && d > 1) d = Math.max(1, d - 0.25);
-        else if (avg < 1 / 75 && d < max) d = Math.min(max, d + 0.25);
-        if (d !== s.dpr) { s.dpr = d; setDpr(d); }
-      }
-    } else s.ft.length = 0;
-    if (s.dpr > Q.dprMax) { s.dpr = Q.dprMax; setDpr(Q.dprMax); }
-
     const loading = (window.__pendingLoads ?? 0) > 0;
-    if (!willPT || loading || s.blend < 1) {
-      composer.render(dt);
+
+    // 7. Adaptive pixel density. Frame times are sampled on every raster frame, but a change is applied only while
+    // the camera is still: a resize reallocates every render target, and doing that mid-flight was itself a stutter.
+    const max = Math.min(Q.dprMax, window.devicePixelRatio || 1);
+    if (s.lastRendered && dtRaw < 0.25) s.ft.push(dtRaw);
+    if (s.ft.length > 240) s.ft.shift();
+    if (!moved && s.still > 0.3 && s.ft.length >= 60 && !loading && !willPT) {
+      const recent = s.ft.slice(-60), avg = recent.reduce((x, y) => x + y, 0) / recent.length;
+      let d = s.dpr;
+      if (avg > 1 / 50 && d > 1) d = Math.max(1, d - 0.25);
+      else if (avg < 1 / 57 && d < max && s.ft.length >= 240 && performance.now() - (s.lastDprChange ?? 0) > 20000) d = Math.min(max, d + 0.25);
+      if (d !== s.dpr) { s.dpr = d; s.lastDprChange = performance.now(); s.ft.length = 0; setDpr(d); s.force = 60; }
+    }
+    if (s.dpr > max) { s.dpr = max; s.ft.length = 0; setDpr(max); }
+
+    // 8. Raster. Nothing to redraw when the camera, exposure and scene are unchanged: skip the frame (saves the
+    // GPU, battery and fan noise while someone reads a caption; also keeps the laptop from throttling).
+    const settling = Math.abs(goal - s.exp) > 1e-3 || s.blend < 1 || loading;
+    if (!willPT) {
+      s.ptRunning = false;
+      if (s.ptState === 'ready' && pt.samples > 0) { pt.reset(); }
+      if (moved || settling || s.still < 0.5 || s.force > 0) { composer.render(dt); s.lastRendered = true; } else s.lastRendered = false;
+      if (s.force > 0) s.force--;
       if (s.samples !== 0) { s.samples = 0; onSamples(0); }
       return;
     }
-    const key = `${showCeil}|${showUpper}`;
-    if (s.ptKey !== key) {
+    s.lastRendered = false;
+
+    // 9. Path tracing (opt-in). The scene BVH is built once per option / lighting setup, in a worker.
+    const key = `${showUpper}`;
+    if (s.ptKey !== key && s.ptState !== 'building') {
+      s.ptState = 'building';
       const envRaster = scene.environmentIntensity;
       scene.environmentIntensity = P.env;
       // Window panes are left out of the path-traced BVH (they would block next-event estimation of sun and
       // sky); frames, sills and heads stay. The raster preview still shows the glass.
       const glazing = scene.getObjectByName('Glazing');
-      const pv = portalRef.current?.visible;
       if (glazing) glazing.visible = false;
       if (portalRef.current) portalRef.current.visible = false;
       PT_READ.on = true;
-      pt.setScene(scene, camera);
-      PT_READ.on = false;
-      if (glazing) glazing.visible = true;
-      if (portalRef.current) portalRef.current.visible = pv;
-      scene.environmentIntensity = envRaster;
-      s.ptKey = key;
-      s.camDirty = false;
-    } else if (s.camDirty) {
-      pt.updateCamera();
-      s.camDirty = false;
+      const done = () => { s.ptKey = key; s.ptState = 'ready'; s.ptMat = false; s.camDirty = true; };
+      const restore = () => { PT_READ.on = false; if (glazing) glazing.visible = true; if (portalRef.current) portalRef.current.visible = true; scene.environmentIntensity = envRaster; };
+      if (pt.__worker) {
+        const job = pt.setSceneAsync(scene, camera);
+        restore(); // the scene is captured synchronously; the BVH is built off-thread
+        job.then(done, () => { s.ptState = 'error'; });
+      } else { pt.setScene(scene, camera); restore(); done(); }
     }
-    pt.renderSample();
+    if (s.ptState !== 'ready') { composer.render(dt); return; }
+    if (s.ptMat) { PT_READ.on = true; pt.updateMaterials(); PT_READ.on = false; s.ptMat = false; }
+    if (s.camDirty) { pt.updateCamera(); s.camDirty = false; }
+    if (s.force > 0 || settling || !s.ptRunning) { pt.__needRaster = true; if (s.force > 0) s.force--; }
+    s.ptRunning = true;
+    pt.renderScale = 0.75 / gl.getPixelRatio();
+    pt.renderSample(); // draws the raster view (rasterizeSceneCallback) until PT_MIN samples, then fades in
     const n = Math.floor(pt.samples);
     if (n !== s.samples) { s.samples = n; onSamples(n); }
   }, 1);
@@ -539,8 +600,10 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
         ))}
       </group>
       <group ref={portalRef} name="WindowPortals">
-        {portals.map((p) => (
-          <rectAreaLight key={p.name} position={p.pos} width={p.w} height={p.h} intensity={0} color={P.portalColor} />
+        {portalTargets.map((o, i) => <primitive key={`t${i}`} object={o} />)}
+        {portals.map((p, i) => (
+          <spotLight key={p.name} position={p.pos} target={portalTargets[i]} angle={Math.PI / 2 * 0.99} penumbra={1} decay={2} distance={10}
+            intensity={0} color={P.portalColor} userData={{ area: p.w * p.h }} />
         ))}
       </group>
       <group name="Apartment">
