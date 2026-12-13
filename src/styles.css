@@ -268,3 +268,9 @@ html.panel-open .caption { inset-inline-end: calc(var(--gap) * 2 + var(--panel-w
   background: #20262b; color: #f5f3ef; text-align: center; font-family: var(--sans); }
 .gl-fail strong { font-size: 20px; } .gl-fail p { max-width: 460px; opacity: 0.8; line-height: 1.5; margin: 0; }
 .gl-fail code { font-size: 11px; opacity: 0.5; max-width: 90vw; overflow-wrap: anywhere; }
+
+.diag { position: fixed; left: 8px; bottom: 8px; z-index: 50; max-width: min(520px, 94vw); max-height: 60vh; overflow: auto; padding: 10px 12px;
+  background: rgba(255,255,255,0.97); color: #111; border: 2px solid #c9772f; border-radius: 4px; font: 11px/1.45 ui-monospace, Menlo, monospace; direction: ltr; text-align: left; }
+.diag pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0; }
+.diag button { margin-inline-end: 6px; font: 600 12px var(--sans); padding: 5px 10px; }
+.gl-fail .ghost { margin-top: 10px; color: #f5f3ef; border-color: rgba(255,255,255,0.4); }

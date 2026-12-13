@@ -6,6 +6,7 @@ import { buildShell } from './lib/shell.js';
 import { buildStops, HOLD, roomName } from './lib/tour.js';
 import { objectName, isOptional, isShown } from './lib/objects.js';
 import { Minimap } from './Minimap.jsx';
+import Diagnostics from './Diagnostics.jsx';
 import { PLAN_UP_BEARING } from './lib/plan.js';
 import { FINISHES, DEFAULT_FINISHES, LIGHT_TEMPS, lampColor, MATS, LOOKS, SLOT_LABEL } from './lib/materials.js';
 import { LANGS, t as tr } from './lib/i18n.js';
@@ -30,6 +31,7 @@ const stored = (() => { try { return JSON.parse(localStorage.getItem(STORE)) ?? 
 // WebGL is required for the 3D model. Checked once; without it the page explains instead of going blank.
 const WEBGL = (() => { try { const c = document.createElement('canvas'); return !!(c.getContext('webgl2') || c.getContext('webgl')); } catch { return false; } })();
 // Any error inside the 3D view (e.g. the GPU refuses a context) shows a message instead of blanking the whole page.
+const DIAG = new URLSearchParams(location.search).has('diag');
 class StageBoundary extends Component {
   constructor(p) { super(p); this.state = { err: null }; }
   static getDerivedStateFromError(err) { return { err }; }
@@ -86,6 +88,7 @@ export default function App() {
   const [openRooms, setOpenRooms] = useState(() => new Set());
   const [exp, setExp] = useState({ edge: 3840, aspect: '16:9', pt: false, samples: 96, busy: false, progress: 0 });
   const camInfo = useRef({});
+  const [glLost, setGlLost] = useState(false);
   const [mmOpen, setMmOpen] = useState(() => stored.minimap !== false);
   const [dims, setDims] = useState(() => ({ on: false, wall: true, room: true, furn: true, ...(stored.dims ?? {}) }));
   const tRef = useRef(0), apiRef = useRef(null), walkKeys = useRef({}), scrollerRef = useRef(null);
@@ -284,9 +287,13 @@ export default function App() {
     <>
       {!WEBGL && <div className="gl-fail" role="alert"><strong>{L.noWebGL}</strong><p>{L.noWebGLHelp}</p></div>}
       {WEBGL && <LoadingVeil L={L} />}
+      {DIAG && <Diagnostics />}
+      {glLost && <div className="gl-fail" role="alert"><strong>{L.glLost}</strong><p>{L.glLostHelp}</p>
+        <button className="ghost" onClick={() => { try { const st = JSON.parse(localStorage.getItem(STORE) ?? '{}'); localStorage.setItem(STORE, JSON.stringify({ ...st, q: 'perf' })); } catch { /* */ } location.reload(); }}>{L.glLostReload}</button></div>}
       {WEBGL && <StageBoundary fallback={(e) => <div className="gl-fail" role="alert"><strong>{L.glError}</strong><p>{L.noWebGLHelp}</p><code>{String(e?.message ?? e).slice(0, 160)}</code></div>}>
       <div className="stage" aria-hidden="true">
-        <Canvas shadows dpr={[1, QUALITY[quality].dprMax]} gl={{ antialias: true, powerPreference: 'high-performance' }} camera={{ fov: 55, near: 0.05, far: 1500 }}>
+        <Canvas shadows dpr={[1, QUALITY[quality].dprMax]} gl={{ antialias: true, powerPreference: 'high-performance' }}
+          onCreated={({ gl }) => gl.domElement.addEventListener('webglcontextlost', (e) => { e.preventDefault(); console.error('WebGL context lost'); setGlLost(true); })} camera={{ fov: 55, near: 0.05, far: 1500 }}>
           <Suspense fallback={null}>
             <Scene S={S} stops={stops} tRef={tRef} preset={preset} realism={realism} quality={quality} mode={mode} jump={jump}
               finishes={finishes} lightTemp={lightTemp} showRef={showRef} reduced={reduced} activeIdx={active} lang={lang}
