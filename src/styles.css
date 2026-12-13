@@ -235,6 +235,28 @@ html.panel-open .caption { inset-inline-end: calc(var(--gap) * 2 + var(--panel-w
   .modes button { padding: 8px 12px; font-size: 13px; }
   .walkpad { bottom: auto; top: 76px; }
   .hint { bottom: 120px; }
+  .caption { max-height: 34vh; overflow-y: auto; }
+  .caption .notes { display: none; }
+  .caption h2 { font-size: 21px; }
+  .caption .sub { margin-bottom: 4px; }
+  html.locked .caption { display: none; } /* walk / inspect / plan: the model gets the whole screen */
+  .tabs { overflow-x: auto; scrollbar-width: none; }
+  .tabs::-webkit-scrollbar { display: none; }
+  .tabs button { flex: 0 0 auto; padding: 12px 12px; }
+  .tabs .close { position: sticky; inset-inline-end: 0; background: var(--paper, #f5f3ef); }
+  .panel-ui { max-height: 62vh; bottom: calc(var(--gap) + env(safe-area-inset-bottom, 0px)); }
+  .modes { bottom: calc(var(--gap) + env(safe-area-inset-bottom, 0px)); }
+  .modes button { min-height: 40px; }
+  .walkpad { grid-template-columns: repeat(3, 52px); }
+  .walkpad button { height: 52px; }
+  .obj-edit select, .obj-edit input, .pane button { min-height: 36px; }
+  html.panel-open .movebar { display: none; }
+}
+@supports (top: env(safe-area-inset-top)) {
+  .bar { top: calc(var(--gap) + env(safe-area-inset-top)); }
+  .dims-btn { top: calc(64px + env(safe-area-inset-top)); }
+  .move-btn { top: calc(106px + env(safe-area-inset-top)); }
+  @media (max-width: 640px) { .move-btn { top: calc(112px + env(safe-area-inset-top)); } }
 }
 @media (prefers-reduced-motion: reduce) {
   .caption { animation: none; transition: none; }
@@ -253,7 +275,26 @@ html.panel-open .caption { inset-inline-end: calc(var(--gap) * 2 + var(--panel-w
 .dims-btn { position: fixed; top: 64px; inset-inline-end: 12px; z-index: 6; display: flex; align-items: center; gap: 6px; height: 34px; padding: 0 11px;
   background: rgba(245, 243, 239, 0.94); color: var(--ink); border: 1px solid var(--hair); border-radius: 3px; font: 600 12.5px var(--sans); cursor: pointer; box-shadow: 0 2px 8px rgba(0,0,0,0.15); }
 .dims-btn.on { background: var(--ink); color: #f5f3ef; border-color: var(--ink); }
-@media (max-width: 640px) { .dims-btn span { display: none; } .dims-btn { padding: 0 8px; } }
+.move-btn { position: fixed; top: 106px; inset-inline-end: 12px; z-index: 6; display: flex; align-items: center; gap: 6px; height: 34px; padding: 0 11px;
+  background: rgba(245, 243, 239, 0.94); color: var(--ink); border: 1px solid var(--hair); border-radius: 3px; font: 600 12.5px var(--sans); cursor: pointer; box-shadow: 0 2px 8px rgba(0,0,0,0.15); }
+.move-btn.on { background: var(--bronze); color: #fff; border-color: var(--bronze); }
+@media (max-width: 640px) { .dims-btn span, .move-btn span { display: none; } .dims-btn, .move-btn { padding: 0; width: 40px; height: 40px; justify-content: center; } .move-btn { top: 112px; } }
+
+/* Move furniture */
+html.moving .caption, html.moving .hint, html.moving .status { display: none; }
+html.moving .plan-label { pointer-events: none; opacity: 0.6; } /* labels must not block grabbing the furniture under them */
+.movebar { position: fixed; z-index: 7; left: 50%; transform: translateX(-50%); bottom: calc(var(--gap) + 52px + env(safe-area-inset-bottom, 0px)); display: flex; align-items: center; gap: 6px;
+  max-width: calc(100vw - 2 * var(--gap)); padding: 6px; background: rgba(245, 243, 239, 0.97); border: 1px solid var(--hair); border-radius: 4px; box-shadow: 0 4px 18px rgba(0,0,0,0.22); font-family: var(--sans); }
+.movebar .mb-name { display: flex; flex-direction: column; padding: 0 8px; min-width: 0; font-size: 13.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.movebar .mb-name small { font-size: 11.5px; font-weight: 400; color: var(--pencil); white-space: normal; }
+.movebar button { flex: 0 0 auto; min-height: 40px; padding: 0 12px; border: 1px solid var(--hair); border-radius: 3px; background: #fff; font-size: 13px; color: var(--ink); white-space: nowrap; }
+.movebar .mb-done { background: var(--ink); color: #f5f3ef; border-color: var(--ink); }
+@media (max-width: 640px) {
+  .movebar { flex-wrap: wrap; width: calc(100vw - 2 * var(--gap)); }
+  .movebar .mb-name { flex: 1 0 100%; padding: 2px 6px 4px; }
+  .movebar button { flex: 1 1 0; font-size: 13px; padding: 0 6px; }
+}
+.move-row { display: flex; flex-wrap: wrap; gap: 6px; }
 
 /* Loading veil and WebGL failure message */
 .veil { position: fixed; inset: 0; z-index: 4; display: grid; place-items: center; background: #20262b; transition: opacity 0.45s; pointer-events: none; }

@@ -5,6 +5,7 @@ import { Scene, PRESETS, QUALITY, PT_MIN } from './scene/Scene.jsx';
 import { buildShell } from './lib/shell.js';
 import { buildStops, HOLD, roomName } from './lib/tour.js';
 import { objectName, isOptional, isShown } from './lib/objects.js';
+import { isMovable, isMoved } from './lib/moves.js';
 import { Minimap } from './Minimap.jsx';
 import Diagnostics from './Diagnostics.jsx';
 import { PLAN_UP_BEARING } from './lib/plan.js';
@@ -25,6 +26,7 @@ const ASPECTS = [['16:9', 16 / 9], ['3:2', 3 / 2], ['4:3', 4 / 3], ['1:1', 1], [
 // Persisted preferences (per browser). URL parameters win over stored values.
 const STORE = 'hk14:v2';
 const PT_LIVE = new URLSearchParams(location.search).get('pt') === '1';
+const MOVE_STORE = 'hk14:moves:v1'; // furniture moved by the user, per option: { A: { id: { x, y, r } } } (cm, degrees)
 const OBJ_STORE = 'hk14:objects:v1'; // per-object looks/colours, per option: { A: { id: { mat: { look, color } } }, ... }
 const PALETTE = ['#f4f4f1', '#d9d4c9', '#8d8a82', '#2b2b2b', '#c9a47a', '#6e4b34', '#7d7f62', '#8e4632', '#3f5a6b', '#b8955c'];
 const stored = (() => { try { return JSON.parse(localStorage.getItem(STORE)) ?? {}; } catch { return {}; } })();
@@ -60,13 +62,16 @@ function LoadingVeil({ L }) {
     </div>
   );
 }
+// Phones and tablets: coarse pointer (touch) as the main input.
+const IS_TOUCH = window.matchMedia?.('(pointer: coarse)').matches ?? false;
+const NARROW = window.innerWidth < 900;
 const pick = (key, valid, fallback) => (valid(params.get(key)) ? params.get(key) : valid(stored[key]) ? stored[key] : fallback);
 
 export default function App() {
   const [opt, setOpt] = useState(() => pick('option', (v) => IDS.includes(v), 'A'));
   const [preset, setPreset] = useState(() => pick('time', (v) => !!PRESETS[v], 'morning'));
   const [lang, setLang] = useState(() => pick('lang', (v) => !!LANGS[v], 'he'));
-  const [quality, setQuality] = useState(() => pick('q', (v) => !!QUALITY[v], 'high'));
+  const [quality, setQuality] = useState(() => pick('q', (v) => !!QUALITY[v], IS_TOUCH ? 'performance' : 'high'));
   // Live path tracing is opt-in and not remembered: on this kind of GPU it needs ~30 s+ of standing still before a
   // clean image exists, so it must never be the default view. (?pt=1 turns it on for a visit.)
   // Live path tracing is too slow and grainy on current hardware (README, "למה אין path tracing חי"); it stays
@@ -83,13 +88,15 @@ export default function App() {
   const [panelOpen, setPanelOpen] = useState(false);
   const [objectsAll, setObjectsAll] = useState(() => { try { return JSON.parse(localStorage.getItem(OBJ_STORE)) ?? {}; } catch { return {}; } });
   const [tree, setTree] = useState([]);
+  const [movesAll, setMovesAll] = useState(() => { try { return JSON.parse(localStorage.getItem(MOVE_STORE)) ?? {}; } catch { return {}; } });
+  const [moveMode, setMoveMode] = useState(false);
   const [selected, setSelected] = useState(null);
   const [objQuery, setObjQuery] = useState('');
   const [openRooms, setOpenRooms] = useState(() => new Set());
   const [exp, setExp] = useState({ edge: 3840, aspect: '16:9', pt: false, samples: 96, busy: false, progress: 0 });
   const camInfo = useRef({});
   const [glLost, setGlLost] = useState(false);
-  const [mmOpen, setMmOpen] = useState(() => stored.minimap !== false);
+  const [mmOpen, setMmOpen] = useState(() => (typeof stored.minimap === 'boolean' ? stored.minimap : !NARROW));
   const [dims, setDims] = useState(() => ({ on: false, wall: true, room: true, furn: true, ...(stored.dims ?? {}) }));
   const tRef = useRef(0), apiRef = useRef(null), walkKeys = useRef({}), scrollerRef = useRef(null);
   const L = tr(lang);
@@ -106,6 +113,16 @@ export default function App() {
   // ---- Object tree -------------------------------------------------------------------------------------------
   const objects = objectsAll[opt] ?? {};
   useEffect(() => { try { localStorage.setItem(OBJ_STORE, JSON.stringify(objectsAll)); } catch { /* private mode */ } }, [objectsAll]);
+  useEffect(() => { try { localStorage.setItem(MOVE_STORE, JSON.stringify(movesAll)); } catch { /* private mode */ } }, [movesAll]);
+  const moves = useMemo(() => movesAll[opt] ?? {}, [movesAll, opt]);
+  const setMove = useCallback((id, mv) => setMovesAll((all) => {
+    const cur = { ...(all[opt] ?? {}) };
+    if (mv && isMoved(mv)) cur[id] = { x: mv.x ?? 0, y: mv.y ?? 0, r: ((mv.r ?? 0) % 360 + 360) % 360 }; else delete cur[id];
+    return { ...all, [opt]: cur };
+  }), [opt]);
+  const rotate = useCallback((id) => { const mv = { x: 0, y: 0, r: 0, ...(moves[id] ?? {}) }; setMove(id, { ...mv, r: mv.r + 90 }); }, [moves, setMove]);
+  // Picking while moving: select without opening the panel over the model.
+  const onSelect = useCallback((id) => setSelected(id), []);
   useEffect(() => { setSelected(null); }, [opt]);
   const setOv = useCallback((id, mat, ov) => setObjectsAll((all) => {
     const cur = { ...(all[opt] ?? {}) }, parts = { ...(cur[id] ?? {}) };
@@ -193,6 +210,7 @@ export default function App() {
     });
   }, [active, pageH]);
   useLayoutEffect(() => { document.documentElement.classList.toggle('locked', mode !== 'tour'); }, [mode]);
+  useLayoutEffect(() => { document.documentElement.classList.toggle('moving', moveMode); }, [moveMode]);
   useLayoutEffect(() => { document.documentElement.classList.toggle('panel-open', panelOpen); }, [panelOpen]);
 
   const switchOption = (id) => {
@@ -289,7 +307,7 @@ export default function App() {
       {WEBGL && <LoadingVeil L={L} />}
       {DIAG && <Diagnostics />}
       {glLost && <div className="gl-fail" role="alert"><strong>{L.glLost}</strong><p>{L.glLostHelp}</p>
-        <button className="ghost" onClick={() => { try { const st = JSON.parse(localStorage.getItem(STORE) ?? '{}'); localStorage.setItem(STORE, JSON.stringify({ ...st, q: 'perf' })); } catch { /* */ } location.reload(); }}>{L.glLostReload}</button></div>}
+        <button className="ghost" onClick={() => { try { const st = JSON.parse(localStorage.getItem(STORE) ?? '{}'); localStorage.setItem(STORE, JSON.stringify({ ...st, q: 'performance' })); } catch { /* */ } location.reload(); }}>{L.glLostReload}</button></div>}
       {WEBGL && <StageBoundary fallback={(e) => <div className="gl-fail" role="alert"><strong>{L.glError}</strong><p>{L.noWebGLHelp}</p><code>{String(e?.message ?? e).slice(0, 160)}</code></div>}>
       <div className="stage" aria-hidden="true">
         <Canvas shadows dpr={[1, QUALITY[quality].dprMax]} gl={{ antialias: true, powerPreference: 'high-performance' }}
@@ -298,7 +316,8 @@ export default function App() {
             <Scene S={S} stops={stops} tRef={tRef} preset={preset} realism={realism} quality={quality} mode={mode} jump={jump}
               finishes={finishes} lightTemp={lightTemp} showRef={showRef} reduced={reduced} activeIdx={active} lang={lang}
               onActive={setActive} onSamples={setSamples} onPlanPick={onPlanPick} apiRef={apiRef} walkKeys={walkKeys} onWalkRoom={onWalkRoom}
-              objects={objects} selected={selected} onObjects={setTree} onPick={onPick} camInfo={camInfo} dims={dims} />
+              objects={objects} selected={selected} onObjects={setTree} onPick={onPick} camInfo={camInfo} dims={dims}
+              moves={moves} moveMode={moveMode} onMove={setMove} onSelect={onSelect} />
           </Suspense>
         </Canvas>
       </div>
@@ -354,6 +373,22 @@ export default function App() {
         <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M3 15.5 15.5 3 21 8.5 8.5 21z M7 11.5l2 2 M9.5 9l3 3 M12 6.5l2 2 M14.5 4l1.5 1.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round" /></svg>
         <span>{L.dims}</span>
       </button>
+      <button className={`move-btn ${moveMode ? 'on' : ''}`} aria-pressed={moveMode} title={L.moveOn}
+        onClick={() => { const on = !moveMode; setMoveMode(on); if (on) { setPanelOpen(false); if (mode === 'tour') setMode('plan'); } }}>
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 2v20M2 12h20M12 2l-3 3M12 2l3 3M12 22l-3-3M12 22l3-3M2 12l3-3M2 12l3 3M22 12l-3-3M22 12l-3 3" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" /></svg>
+        <span>{L.move}</span>
+      </button>
+      {moveMode && (
+        <div className="movebar" role="toolbar" aria-label={L.moveOn} dir={dir}>
+          <span className="mb-name">{selected && !selected.startsWith('floor:') ? objectName(selected, lang) : L.movePick}
+            <small>{selected && !isMovable(selected) && !selected.startsWith('floor:') ? L.moveFixed : L.moveHint}</small></span>
+          {selected && isMovable(selected) && <>
+            <button onClick={() => rotate(selected)}>⟳ <span>{L.moveRotate}</span></button>
+            {isMoved(moves[selected]) && <button onClick={() => setMove(selected, null)}>↺ <span>{L.moveReset}</span></button>}
+          </>}
+          <button className="mb-done" onClick={() => setMoveMode(false)}>{L.moveDone}</button>
+        </div>
+      )}
 
       <aside id="panel" className={`panel-ui ${panelOpen ? 'open' : ''}`} aria-label={L.panel} dir={dir}>
         <div className="tabs" role="tablist">
@@ -458,7 +493,7 @@ export default function App() {
                           <button className={`obj ${selected === o.id ? 'on' : ''} ${isShown(o.id, objects[o.id]) ? '' : 'off'}`} onClick={() => selectFromTree(o.id)} aria-expanded={selected === o.id}>
                             <span>{objectName(o.id, lang)}{isOptional(o.id) && <small className="opt-tag"> · {L.objOptionalOne}</small>}</span>
                             <span className="chips" aria-hidden="true">{o.slots.map((m) => <i key={m} style={{ background: colorOf(o.id, m) }} />)}</span>
-                            {objects[o.id] && <em title={L.objEditedOne}>●</em>}
+                            {(objects[o.id] || isMoved(moves[o.id])) && <em title={L.objEditedOne}>●</em>}
                           </button>
                           {selected === o.id && (
                             <div className="obj-edit">
@@ -467,6 +502,13 @@ export default function App() {
                                   <input type="checkbox" checked={isShown(o.id, objects[o.id])} onChange={(e) => setShow(o.id, e.target.checked)} />
                                   <span>{L.objShow}</span>
                                 </label>
+                              )}
+                              {isMovable(o.id) && (
+                                <div className="row move-row">
+                                  <button className="ghost small" onClick={() => { setMoveMode(true); setPanelOpen(false); if (mode === 'tour') setMode('plan'); }}>✥ {L.moveOn}</button>
+                                  <button className="ghost small" onClick={() => rotate(o.id)}>⟳ {L.moveRotate}</button>
+                                  {isMoved(moves[o.id]) && <button className="ghost small" onClick={() => setMove(o.id, null)}>↺ {L.moveReset}</button>}
+                                </div>
                               )}
                               {o.slots.map((m) => {
                                 const ov = objects[o.id]?.[m] ?? {};
@@ -500,6 +542,8 @@ export default function App() {
             </div>
             <p className="hint-line">{L.objHint}</p>
             {Object.keys(objects).length > 0 && <button className="ghost" onClick={() => setObjectsAll((all) => ({ ...all, [opt]: {} }))}>{L.objResetAll}</button>}
+            {Object.keys(moves).length > 0 && <button className="ghost" onClick={() => setMovesAll((all) => ({ ...all, [opt]: {} }))}>{L.moveResetAll}</button>}
+            <p className="note">{L.moveNote}</p>
           </section>
         )}
 

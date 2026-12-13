@@ -20,6 +20,7 @@ const TYPES = [
   [/Nightstand/, { he: 'שידת לילה', en: 'Nightstand' }],
   [/Bed/, { he: 'מיטה', en: 'Bed' }],
   [/Wardrobe/, { he: 'ארון בגדים', en: 'Wardrobe' }],
+  [/^Desks$/, { he: 'כיסא עבודה', en: 'Desk chair' }], // chairs are tagged by group: 'Desk_Chair' -> 'Desks'
   [/Desk/, { he: 'שולחן עבודה', en: 'Desk' }],
   [/Sofa/, { he: 'ספה', en: 'Sofa' }],
   [/Armchair/, { he: 'כורסה', en: 'Armchair' }],
