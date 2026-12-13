@@ -9,7 +9,7 @@ function inRooms(rooms, x, y) {
 }
 
 // Builds the architectural shell of one option from its plan spec (all dimensions in plan cm).
-export function buildShell(S) {
+export function buildShell(S, { raw = false } = {}) {
   const main = new Batch(), ceil = new Batch(), glass = new Batch();
   const colliders = [], doors = [], labels = [];
 
@@ -66,7 +66,7 @@ export function buildShell(S) {
     let big = null, area = 0;
     for (const r of rects) {
       const [a, b, c, d] = norm(r);
-      main.add(ROOM_FLOOR_MAT[finish] ?? 'Terrazzo', worldBox(a, b, c, d, -1, 0));
+      main.add(ROOM_FLOOR_MAT[finish] ?? 'Terrazzo', worldBox(a, b, c, d, -1, 0), `floor:${id}`);
       ceil.add('Plaster', worldBox(a, b, c, d, h - 1, h));
       const ar = (c - a) * (d - b);
       area += ar;
@@ -76,7 +76,7 @@ export function buildShell(S) {
   }
   for (const r of S.slab) ceil.add('Concrete', worldBox(...r, WALL_H, WALL_H + TOP_SLAB));
 
-  return { main: main.merged(), ceilings: ceil.merged(), glass: glass.merged(), colliders, doors, labels };
+  return { main: raw ? null : main.merged(), mainBatch: raw ? main : null, ceilings: ceil.merged(), glass: glass.merged(), colliders, doors, labels };
 }
 
 export const planToWorld = (x, y, z = 0) => [x * CM, FLOOR_Y + z * CM, y * CM];

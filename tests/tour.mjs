@@ -20,7 +20,7 @@ for (let i = 0; i < stops.length; i++) {
   if (only && !only.includes(stops[i])) continue;
   await page.evaluate((i) => window.__tour.goTo(i), i);
   await page.waitForTimeout(300);
-  await page.waitForFunction(() => window.__camSettled === true, null, { timeout: 20000, polling: 100 }).catch(async () => console.log('  not settled', JSON.stringify(await page.evaluate(() => window.__cam))));
+  await page.waitForFunction(() => window.__camSettled === true, null, { timeout: 20000, polling: 100 }).catch(async () => console.log('  not settled', JSON.stringify(await page.evaluate(() => window.__cam?.position?.toArray()))));
   await page.waitForTimeout(900);
   if (want > 0) {
     await page.waitForFunction((n) => window.__tour.samples >= n, want, { timeout: 180000, polling: 250 }).catch(() => console.log('  timeout waiting samples'));
