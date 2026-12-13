@@ -13,6 +13,11 @@ const MAP = { Diffuse: 'diff', nor_gl: 'nor', Rough: 'rough' };
 const HDRI = ['kloofendal_43d_clear_puresky', 'qwantani_dusk_2_puresky', 'qwantani_night_puresky'];
 const MODELS = ['potted_plant_02', 'potted_plant_04'];
 
+// Assets are committed to the repository: when they are all present, don't touch the network (keeps CI / Vercel
+// builds independent of the Poly Haven API). A failed download with files present is a warning, not a failed build.
+const present = Object.keys(TEX).every((id) => fs.existsSync(`${OUT}/textures/${id}`) && fs.readdirSync(`${OUT}/textures/${id}`).length >= 2)
+  && HDRI.every((id) => fs.existsSync(`${OUT}/hdri/${id}_2k.hdr`)) && MODELS.every((id) => fs.existsSync(`${OUT}/models/${id}/${id}.gltf`));
+if (present) { console.log('assets: all present'); process.exit(0); }
 const api = async (id) => (await fetch(`https://api.polyhaven.com/files/${id}`)).json();
 let total = 0, fetched = 0;
 async function dl(url, file) {

@@ -1,4 +1,4 @@
-import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Component, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Canvas } from '@react-three/fiber';
 import OPTIONS from './data/options.json';
 import { Scene, PRESETS, QUALITY, PT_MIN } from './scene/Scene.jsx';
@@ -27,6 +27,37 @@ const PT_LIVE = new URLSearchParams(location.search).get('pt') === '1';
 const OBJ_STORE = 'hk14:objects:v1'; // per-object looks/colours, per option: { A: { id: { mat: { look, color } } }, ... }
 const PALETTE = ['#f4f4f1', '#d9d4c9', '#8d8a82', '#2b2b2b', '#c9a47a', '#6e4b34', '#7d7f62', '#8e4632', '#3f5a6b', '#b8955c'];
 const stored = (() => { try { return JSON.parse(localStorage.getItem(STORE)) ?? {}; } catch { return {}; } })();
+// WebGL is required for the 3D model. Checked once; without it the page explains instead of going blank.
+const WEBGL = (() => { try { const c = document.createElement('canvas'); return !!(c.getContext('webgl2') || c.getContext('webgl')); } catch { return false; } })();
+// Any error inside the 3D view (e.g. the GPU refuses a context) shows a message instead of blanking the whole page.
+class StageBoundary extends Component {
+  constructor(p) { super(p); this.state = { err: null }; }
+  static getDerivedStateFromError(err) { return { err }; }
+  componentDidCatch(err) { console.error('3D view failed:', err); }
+  render() { return this.state.err ? this.props.fallback(this.state.err) : this.props.children; }
+}
+function LoadingVeil({ L }) {
+  const [st, setSt] = useState(() => window.__loadState ?? { loaded: 0, total: 0, done: false });
+  const [gone, setGone] = useState(false);
+  useEffect(() => {
+    const on = (e) => setSt(e.detail);
+    window.addEventListener('hk14:load', on);
+    return () => window.removeEventListener('hk14:load', on);
+  }, []);
+  useEffect(() => { if (st.done) { const t = setTimeout(() => setGone(true), 450); return () => clearTimeout(t); } }, [st.done]);
+  if (gone) return null;
+  const pct = st.total ? Math.round((100 * st.loaded) / st.total) : 0;
+  return (
+    <div className={`veil ${st.done ? 'out' : ''}`} role="status" aria-live="polite">
+      <div className="veil-box">
+        <strong>{L.loading}</strong>
+        <div className="veil-bar"><i style={{ width: `${Math.max(4, pct)}%` }} /></div>
+        <span>{st.total ? `${st.loaded} / ${st.total}` : '…'}</span>
+        <small>{L.loadingNote}</small>
+      </div>
+    </div>
+  );
+}
 const pick = (key, valid, fallback) => (valid(params.get(key)) ? params.get(key) : valid(stored[key]) ? stored[key] : fallback);
 
 export default function App() {
@@ -251,6 +282,9 @@ export default function App() {
 
   return (
     <>
+      {!WEBGL && <div className="gl-fail" role="alert"><strong>{L.noWebGL}</strong><p>{L.noWebGLHelp}</p></div>}
+      {WEBGL && <LoadingVeil L={L} />}
+      {WEBGL && <StageBoundary fallback={(e) => <div className="gl-fail" role="alert"><strong>{L.glError}</strong><p>{L.noWebGLHelp}</p><code>{String(e?.message ?? e).slice(0, 160)}</code></div>}>
       <div className="stage" aria-hidden="true">
         <Canvas shadows dpr={[1, QUALITY[quality].dprMax]} gl={{ antialias: true, powerPreference: 'high-performance' }} camera={{ fov: 55, near: 0.05, far: 1500 }}>
           <Suspense fallback={null}>
@@ -261,6 +295,7 @@ export default function App() {
           </Suspense>
         </Canvas>
       </div>
+      </StageBoundary>}
 
       <header className="bar">
         <div className="brand">
