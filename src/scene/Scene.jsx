@@ -17,6 +17,7 @@ import { buildDims } from '../lib/dims.js';
 import Dimensions from './Dimensions.jsx';
 import { buildShell } from '../lib/shell.js';
 import { buildFurniture } from '../lib/furniture.js';
+import { moveBatch, moveSpec, centres, isMovable, moveMatrix } from '../lib/moves.js';
 import { buildSite } from '../lib/site.js';
 import { sampleCamera, buildWalkMap, walkValid, walkSpawn, roomName } from '../lib/tour.js';
 import { sunPosition } from '../lib/sun.js';
@@ -86,7 +87,7 @@ function RefOverlay({ S }) {
 const disposeList = (list) => list.forEach(({ geometry }) => geometry.dispose());
 
 export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, finishes, lightTemp, showRef, reduced, activeIdx, lang,
-  onActive, onSamples, onPlanPick, apiRef, walkKeys, onWalkRoom, objects, selected, onObjects, onPick, camInfo, dims }) {
+  onActive, onSamples, onPlanPick, apiRef, walkKeys, onWalkRoom, objects, selected, onObjects, onPick, camInfo, dims, moves, moveMode, onMove, onSelect }) {
   const { gl, scene, camera, size, setDpr, viewport } = useThree();
   const P = PRESETS[preset];
   const Q = QUALITY[quality] ?? QUALITY.high;
@@ -102,9 +103,16 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
   }), [shell]);
   useEffect(() => () => { shell.mainBatch.dispose(); disposeList(shell.ceilings); disposeList(shell.glass); doorGeoms.forEach((d) => d.g.dispose()); }, [shell, doorGeoms]);
   useEffect(() => () => { furn.batch.dispose(); disposeList(furn.glass); }, [furn]);
+  // The user's furniture layout (see moves.js): moved pieces are transformed copies; the spec is not changed.
+  const ctr = useMemo(() => centres(furn.batch), [furn]);
+  const fb = useMemo(() => moveBatch(furn.batch, moves, ctr), [furn, moves, ctr]);
+  useEffect(() => () => fb.disposeOwn?.(), [fb]);
+  const SF = useMemo(() => moveSpec(S, moves, ctr), [S, moves, ctr]);
+  const [dragTag, setDragTag] = useState(null);
+  const dragRef = useRef(null);
   const site = useMemo(() => buildSite(), []);
   useEffect(() => () => Object.values(site).forEach(disposeList), [site]);
-  const walkMap = useMemo(() => buildWalkMap(S, shell.colliders), [S, shell]);
+  const walkMap = useMemo(() => buildWalkMap(SF, shell.colliders), [SF, shell]);
 
   const ceilRef = useRef(), upperRef = useRef(), sunRef = useRef(), portalRef = useRef(), lampRef = useRef();
   const sunTarget = useMemo(() => new THREE.Object3D(), []);
@@ -315,44 +323,44 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
   // Hidden objects (switched off in the Objects tab; optional items are off until switched on) are left out.
   const hiddenRef = useRef(new Set());
   const hiddenSig = useMemo(() => {
-    const h = new Set(furn.batch.tags.filter((t) => !isShown(t, objects?.[t])));
+    const h = new Set(fb.tags.filter((t) => !isShown(t, objects?.[t]) || t === dragTag));
     hiddenRef.current = h;
     return [...h].sort().join(',');
-  }, [furn, objects]);
+  }, [fb, objects, dragTag]);
   const objKeys = Object.keys(objMats).sort().join(',') + '#' + hiddenSig;
   const keyOf = (mat, tag) => (hiddenRef.current.has(tag) ? null : objMatsRef.current[`${tag}|${mat}`] ? `${tag}|${mat}` : mat);
   const shellMain = useMemo(() => shell.mainBatch.merged(keyOf, true), [shell, objKeys]); // eslint-disable-line react-hooks/exhaustive-deps
-  const furnMerged = useMemo(() => furn.batch.merged(keyOf, true), [furn, objKeys]); // eslint-disable-line react-hooks/exhaustive-deps
+  const furnMerged = useMemo(() => fb.merged(keyOf, true), [fb, objKeys]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => () => disposeList(shellMain), [shellMain]);
   useEffect(() => () => disposeList(furnMerged), [furnMerged]);
   useEffect(() => { st.current.ptKey = ''; st.current.force = 60; }, [shellMain, furnMerged]); // geometry changed: rebuild PT BVH
 
-  const batchOf = useCallback((id) => (id?.startsWith('floor:') ? shell.mainBatch : furn.batch), [shell, furn]);
+  const batchOf = useCallback((id) => (id?.startsWith('floor:') ? shell.mainBatch : fb), [shell, fb]);
   useEffect(() => {
-    const slots = { ...shell.mainBatch.slots(), ...furn.batch.slots() };
+    const slots = { ...shell.mainBatch.slots(), ...fb.slots() };
     const box = new THREE.Box3(), c = new THREE.Vector3();
     onObjects?.(buildObjectTree(S, slots, (id) => { batchOf(id).bounds(id, box).getCenter(c); return [c.x / CM, c.z / CM]; }));
-  }, [S, shell, furn, batchOf, onObjects]);
+  }, [S, shell, fb, batchOf, onObjects]);
   const selBox = useMemo(() => {
-    if (!selected) return null;
+    if (!selected || selected === dragTag) return null;
     const b = batchOf(selected).bounds(selected);
     if (b.isEmpty()) return null;
     const h = new THREE.Box3Helper(b.expandByScalar(0.03), 0xc9772f);
     h.material.depthTest = false; h.material.transparent = true; h.renderOrder = 20; h.name = 'Selection';
     return h;
-  }, [selected, batchOf]);
+  }, [selected, batchOf, dragTag]);
   useEffect(() => { st.current.force = 60; return () => { selBox?.geometry.dispose(); selBox?.material.dispose(); }; }, [selBox]);
 
   // Dimensions view (walls, rooms, furniture); hidden objects are left out.
   const dimItems = useMemo(() => {
     if (!dims?.on) return null;
     const box = new THREE.Box3(), bounds = [];
-    for (const t of furn.batch.tags) if (t?.startsWith('opt:')) {
-      furn.batch.bounds(t, box);
+    for (const t of fb.tags) if (t?.startsWith('opt:')) {
+      fb.bounds(t, box);
       if (!box.isEmpty()) bounds.push([t, [box.min.x / CM, box.min.z / CM, box.max.x / CM, box.max.z / CM, (box.min.y - FLOOR_Y) / CM, (box.max.y - FLOOR_Y) / CM]]);
     }
-    return buildDims(S, bounds, (id) => !isShown(id, objects?.[id]));
-  }, [dims?.on, S, furn, objects]);
+    return buildDims(SF, bounds, (id) => !isShown(id, objects?.[id]));
+  }, [dims?.on, SF, fb, objects]);
   useEffect(() => { st.current.force = 60; }, [dimItems, dims]);
   // Click (not drag) on the 3D view selects the object under the pointer.
   useEffect(() => {
@@ -370,13 +378,82 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
       const hit = ray.intersectObjects(groups, true).find((h) => h.object.visible && h.object.parent?.visible !== false);
       if (!hit) return;
       const grp = hit.object.parent?.name, oid = hit.object.geometry.attributes.oid?.getX(hit.face.a) ?? -1;
-      const batch = grp === 'Furniture' ? furn.batch : grp === 'Shell' ? shell.mainBatch : null;
+      const batch = grp === 'Furniture' ? fb : grp === 'Shell' ? shell.mainBatch : null;
       onPick?.(batch && oid >= 0 ? batch.tags[oid] : null);
     };
     window.addEventListener('pointerdown', pd);
     window.addEventListener('pointerup', pu);
     return () => { window.removeEventListener('pointerdown', pd); window.removeEventListener('pointerup', pu); };
-  }, [gl, camera, scene, furn, shell, onPick]);
+  }, [gl, camera, scene, fb, shell, onPick]);
+
+  // ---- Move furniture: press on a movable piece and drag it along the floor (mouse or finger) ---------------
+  // Runs in the capture phase so a drag that starts on furniture never reaches the camera controls.
+  useEffect(() => {
+    if (!moveMode) return;
+    const el = gl.domElement, ray = new THREE.Raycaster(), ndc = new THREE.Vector2(), v = new THREE.Vector3();
+    const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -FLOOR_Y);
+    const setRay = (e) => { const r = el.getBoundingClientRect(); ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1); ray.setFromCamera(ndc, camera); };
+    const onPlane = (e) => { setRay(e); return ray.ray.intersectPlane(plane, v) ? [v.x / CM, v.z / CM] : null; };
+    const inside = (x, y) => walkMap.free.some(([a, b, c, d]) => x >= a && x <= c && y >= b && y <= d);
+    let d = null;
+    const down = (e) => {
+      // the canvas, or the room-label wrappers drawn over it (they let touches through in move mode)
+      if (d || !(e.target === el || el.parentNode?.contains(e.target)) || (e.pointerType === 'mouse' && e.button !== 0)) return;
+      setRay(e);
+      const groups = ['Furniture', 'Shell'].map((n) => scene.getObjectByName(n)).filter(Boolean);
+      const oidOf = (h) => h.object.geometry.attributes.oid?.getX(h.face.a) ?? -1;
+      // first hit that is a wall/floor or a tagged object (light fittings hanging above furniture have no tag)
+      const hit = ray.intersectObjects(groups, true).find((h) => h.object.visible && (h.object.parent?.name !== 'Furniture' || oidOf(h) >= 0));
+      if (!hit || hit.object.parent?.name !== 'Furniture') return;
+      const tag = fb.tags[oidOf(hit)];
+      if (!isMovable(tag) || !ctr[tag]) return; // fixed items: the camera moves as usual
+      plane.constant = -hit.point.y; // drag at the height it was grabbed, so the piece stays under the finger
+      const start = onPlane(e); if (!start) return;
+      e.stopPropagation(); e.preventDefault();
+      const mv0 = { x: 0, y: 0, r: 0, ...(moves?.[tag] ?? {}) };
+      d = { id: e.pointerId, tag, start, mv0, mv: mv0 };
+      dragRef.current = d; setDragTag(tag); onSelect?.(tag);
+    };
+    const move = (e) => {
+      if (!d || e.pointerId !== d.id) return;
+      e.stopPropagation();
+      const q = onPlane(e); if (!q) return;
+      const mv = { ...d.mv0, x: Math.round(d.mv0.x + q[0] - d.start[0]), y: Math.round(d.mv0.y + q[1] - d.start[1]) };
+      const [cx, cz] = ctr[d.tag];
+      if (inside(cx / CM + mv.x, cz / CM + mv.y)) d.mv = mv; // the piece's centre stays inside the flat
+      st.current.force = Math.max(st.current.force, 2);
+    };
+    const up = (e) => {
+      if (!d || e.pointerId !== d.id) return;
+      e.stopPropagation();
+      const fin = d; d = null;
+      if (fin.mv.x !== fin.mv0.x || fin.mv.y !== fin.mv0.y) onMove?.(fin.tag, fin.mv);
+      setDragTag(null); dragRef.current = null;
+    };
+    window.addEventListener('pointerdown', down, true); window.addEventListener('pointermove', move, true);
+    window.addEventListener('pointerup', up, true); window.addEventListener('pointercancel', up, true);
+    return () => {
+      window.removeEventListener('pointerdown', down, true); window.removeEventListener('pointermove', move, true);
+      window.removeEventListener('pointerup', up, true); window.removeEventListener('pointercancel', up, true);
+      if (d) { d = null; dragRef.current = null; setDragTag(null); }
+    };
+  }, [moveMode, gl, camera, scene, fb, ctr, moves, walkMap, onMove, onSelect]);
+  // The piece being dragged is drawn on its own (original geometry + live transform) until it is dropped.
+  const dragGroup = useMemo(() => {
+    if (!dragTag) return null;
+    const g = new THREE.Group(); g.name = 'Dragging'; g.matrixAutoUpdate = false;
+    for (const it of furn.batch.items) if (it.tag === dragTag) {
+      const m = new THREE.Mesh(it.geom, objMatsRef.current[`${dragTag}|${it.mat}`] ?? MATS[it.mat]);
+      m.castShadow = m.receiveShadow = true; g.add(m);
+    }
+    return g;
+  }, [dragTag, furn]);
+  useFrame(() => {
+    const d = dragRef.current;
+    if (!d || !dragGroup || !ctr[d.tag]) return;
+    moveMatrix(ctr[d.tag][0], ctr[d.tag][1], d.mv, dragGroup.matrix);
+    dragGroup.matrixWorldNeedsUpdate = true;
+  }, -1);
 
   useEffect(() => { window.__debug = { MATS, scene, pt, gl, composer, camera, st, furn, shell, S, Box3: THREE.Box3, resetPT: () => { st.current.ptKey = ''; } }; window.__cam = camera; }, [scene, pt, gl, composer, camera, furn, shell, S]);
 
@@ -425,9 +502,30 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
     const el = gl.domElement;
     if (mode === 'tour') return;
     let drag = null;
-    const down = (e) => { drag = { x: e.clientX, y: e.clientY, id: e.pointerId }; el.setPointerCapture?.(e.pointerId); };
-    const up = (e) => { if (drag?.id === e.pointerId) drag = null; };
+    // Touch: one finger rotates / looks / pans, two fingers pinch to zoom (and pan the plan).
+    const pts = new Map();
+    let pinch = null;
+    const pinchState = () => { const [p, q] = [...pts.values()]; return { d: Math.hypot(p.x - q.x, p.y - q.y), mx: (p.x + q.x) / 2, my: (p.y + q.y) / 2 }; };
+    const down = (e) => {
+      pts.set(e.pointerId, { x: e.clientX, y: e.clientY }); el.setPointerCapture?.(e.pointerId);
+      if (pts.size === 2) { drag = null; pinch = pinchState(); } else if (pts.size === 1) drag = { x: e.clientX, y: e.clientY, id: e.pointerId };
+    };
+    const up = (e) => {
+      pts.delete(e.pointerId);
+      if (drag?.id === e.pointerId) drag = null;
+      if (pts.size < 2) pinch = null;
+      if (pts.size === 1) { const [[id, p]] = [...pts]; drag = { x: p.x, y: p.y, id }; } // carry on with the finger left
+    };
     const move = (e) => {
+      if (pts.has(e.pointerId)) pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pinch && pts.size === 2) {
+        const n = pinchState(), s = st.current, f = Math.log(pinch.d / Math.max(n.d, 1)); // > 0: fingers closer = zoom out
+        if (mode === 'orbit') s.orbit.dr += f;
+        else if (mode === 'plan') { s.plan.dh += f; const m = s.plan.h / size.height * 0.9; s.plan.dx -= (n.mx - pinch.mx) * m; s.plan.dz -= (n.my - pinch.my) * m; }
+        else if (mode === 'walk') s.walk.wheel = (s.walk.wheel ?? 0) - f * 8;
+        pinch = n;
+        return;
+      }
       if (!drag || drag.id !== e.pointerId) return;
       const dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag.x = e.clientX; drag.y = e.clientY;
       const s = st.current, k = 0.0042;
@@ -747,7 +845,8 @@ export function Scene({ S, stops, tRef, preset, realism, quality, mode, jump, fi
         </group>
         <Merged list={furnMerged} name="Furniture" mats={objMats} />
         {selBox && <primitive object={selBox} />}
-        {dimItems && <Dimensions S={S} items={dimItems} show={dims} dpr={gl.getPixelRatio()} avoid={mode === 'plan' ? labelAvoid : null} focus={mode === 'tour' ? stops[activeIdx]?.room ?? null : null} />}
+        {dragGroup && <primitive object={dragGroup} />}
+        {dimItems && <Dimensions S={SF} items={dimItems} show={dims} dpr={gl.getPixelRatio()} avoid={mode === 'plan' ? labelAvoid : null} focus={mode === 'tour' ? stops[activeIdx]?.room ?? null : null} />}
         <Merged list={furn.glass} name="FurnitureGlass" cast={false} />
         {furn.plants.map((p, i) => <Plant key={p.name} {...p} idx={i} />)}
       </group>
